@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v8. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v9. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
-Map outlines from Natural Earth, simplified in a Muscat-centred projection.
+Weather fields interpolated from model samples. Map outlines from Natural Earth, simplified in a Muscat-centred projection.
 """
 import ast
+import csv
+import io
 import stat
 import calendar as pycal
 import datetime as dt
@@ -34,7 +36,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = 8
+DASHBOARD_VERSION = 9
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = Path('/sdcard/Download')
 ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
@@ -333,35 +335,134 @@ def get_calendar_feed(url):
         feed_snapshot.update(url=url, at=time.monotonic(), body=body)
         return body
 
-def habit_change(payload, importing=False):
-    today = dt.date.today()
-    marks = dict(habits.get('marks', {}))
-    if importing:
-        month = payload.get('month', '')
-        if not isinstance(month, str) or not re.fullmatch(r'\d{4}-\d{2}', month):
-            raise ValueError('Enter a month as YYYY-MM.')
-        first = dt.date.fromisoformat(month+'-01')
-        if first.year < 1900 or first > today.replace(day=1):
-            raise ValueError('Choose a past or current month.')
-        count = min(pycal.monthrange(first.year, first.month)[1], today.day if first == today.replace(day=1) else 31)
-        missed = payload.get('missed', [])
-        if not isinstance(missed, list) or any(type(n) is not int or not 1 <= n <= count for n in missed):
-            raise ValueError('Missed days must be valid elapsed dates in that month.')
-        for n in range(1, count+1):
-            marks[first.replace(day=n).isoformat()] = 'red' if n in missed else 'blue'
-    else:
-        raw = payload.get('date', '')
-        if not isinstance(raw, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',raw): raise ValueError('Invalid date')
-        day = dt.date.fromisoformat(raw)
-        color = payload.get('color')
-        if day.year < 1900 or day > today or color not in ('red','blue'):
-            raise ValueError('Choose today or a past day, and red or blue.')
-        marks[day.isoformat()] = color
-    new = dict(habits, marks=marks)
-    save_json(HABITS, new)
-    habits.update(new)
-    return {'ok': True, 'habits': habits}
+# Tracker data remains local. Preview is read-only and bound to both the file
+# contents and existing marks, so a later import cannot silently change scope.
+CSV_LIMIT = 256 * 1024
+CSV_NAME = re.compile(r'tracker(?:[ _-][a-z0-9_-]+)?(?:\s*\(\d+\))?\.csv',re.I)
+CSV_BACKUP = ROOT / 'before_csv.json'
 
+
+def habit_change(payload):
+    raw = payload.get('date')
+    if not isinstance(raw,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',raw):
+        raise ValueError('Invalid date')
+    day = dt.date.fromisoformat(raw)
+    color = payload.get('color')
+    if day.year < 1900 or day > dt.date.today() or color not in ('red','blue','clear'):
+        raise ValueError('Select today or an earlier day.')
+    marks = dict(habits.get('marks', {}))
+    if color == 'clear':
+        marks.pop(raw, None)
+    else:
+        marks[raw] = color
+    return store_marks(marks)
+
+
+def store_marks(marks):
+    new = dict(habits, marks=marks)
+    save_json(HABITS,new)
+    habits.update(new)
+    return {'ok':True,'habits':new}
+
+
+def latest_csv():
+    candidates = []
+    try:
+        for path in DOWNLOADS.iterdir():
+            if not CSV_NAME.fullmatch(path.name):
+                continue
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                candidates.append((info.st_mtime_ns,path))
+    except OSError:
+        return None
+    return max(candidates)[1] if candidates else None
+
+
+def parse_csv(content):
+    if len(content) > CSV_LIMIT:
+        raise ValueError('Choose a file under 256 KB.')
+    text = content.decode('utf-8-sig')
+    reader = csv.reader(io.StringIO(text),delimiter=';' if ';' in text.partition('\n')[0] else ',',strict=True)
+    header = [s.strip().lower() for s in next(reader,[])]
+    if header not in (['date','status'],['date','color'],['date','colour']):
+        raise ValueError('The first row must be date,status.')
+    rows = {}
+    today = dt.date.today()
+    for row in reader:
+        n = reader.line_num
+        if not any(s.strip() for s in row):
+            continue
+        if len(row)!=2:
+            raise ValueError(f'Row {n} needs a date and a status.')
+        key, color = (s.strip().lower() for s in row)
+        try:
+            if not re.fullmatch(r'\d{4}-\d\d-\d\d',key):
+                raise ValueError()
+            day = dt.date.fromisoformat(key)
+        except ValueError:
+            raise ValueError(f'Row {n} needs a valid YYYY-MM-DD date.')
+        if day.year < 1900 or day > today:
+            raise ValueError(f'Row {n} is outside the tracking period. Use dates through today.')
+        if color not in ('red','blue'):
+            raise ValueError(f'Row {n} must say blue or red.')
+        if key in rows:
+            raise ValueError(f'Duplicate date at row {n} ({key}).')
+        rows[key] = color
+    if not rows:
+        raise ValueError('Add at least one dated row.')
+    return rows
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+
+
+def csv_action(payload):
+    action = payload.get('action')
+    marks = habits.get('marks',{})
+    if action == 'status':
+        path = latest_csv()
+        backup = read_json(CSV_BACKUP)
+        return {'ok':True,'name':path.name if path else '',
+                'undo':bool(backup and backup.get('after')==fingerprint(marks))}
+    if action == 'undo':
+        backup = read_json(CSV_BACKUP)
+        if not backup or backup.get('after')!=fingerprint(marks):
+            raise ValueError('Marks have changed since import. Undo is unavailable.')
+        return store_marks(backup['marks'])
+    if action not in ('preview','apply'):
+        raise ValueError('Unknown tracker action.')
+    if isinstance(payload.get('text'),str):
+        content = payload['text'].encode('utf-8')
+        name = 'Selected CSV'
+    else:
+        path = latest_csv()
+        if path is None:
+            raise ValueError('No tracker.csv found. Choose a file instead.')
+        name = path.name
+        with os.fdopen(os.open(path,os.O_RDONLY | getattr(os,'O_NOFOLLOW',0) | os.O_NONBLOCK),'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError('Choose a regular CSV file.')
+            content = f.read(CSV_LIMIT+1)
+    rows = parse_csv(content)
+    stamp = fingerprint([marks,rows,name])
+    conflicts = sorted(k for k in rows if k in marks and marks[k]!=rows[k])
+    fresh = sum(k not in marks for k in rows)
+    if action=='preview':
+        return {'ok':True,'stamp':stamp,'name':name,'new':fresh,'conflicts':len(conflicts),
+                'examples':conflicts[:4],'first':min(rows),'last':max(rows),
+                'blue':list(rows.values()).count('blue'),'red':list(rows.values()).count('red')}
+    if payload.get('stamp')!=stamp:
+        raise ValueError('The file or your history changed. Preview it again.')
+    merged = dict(marks)
+    for k,v in rows.items():
+        if k not in marks or payload.get('replace') is True:
+            merged[k] = v
+    if merged!=marks:
+        save_json(CSV_BACKUP,{'marks':marks,'after':fingerprint(merged)})
+        return store_marks(merged)
+    return {'ok':True,'habits':habits}
 
 
 def fetch(url):
@@ -592,6 +693,21 @@ def weather_data():
     return dict(forecasts([MUSCAT],True)[0], state='ok')
 
 
+def map_samples(radius):
+    # Inverse of map_position. Staggered rings fill gaps outside city clusters.
+    origin, lon = math.radians(MUSCAT[1]), math.radians(MUSCAT[2])
+    samples = []
+    for fraction,count in ((0.40,8),(0.86,16)):
+        arc = radius * fraction / 6371.0088
+        for i in range(count):
+            angle = 2*math.pi*(i+0.5)/count
+            lat = math.asin(math.sin(origin)*math.cos(arc)+math.cos(origin)*math.sin(arc)*math.cos(angle))
+            delta = math.atan2(math.sin(angle)*math.sin(arc)*math.cos(origin),
+                               math.cos(arc)-math.sin(origin)*math.sin(lat))
+            samples.append(('',round(math.degrees(lat),4),round(math.degrees(lon+delta),4)))
+    return samples
+
+
 def region_data(radius, refresh):
     # Never block Home or other connections while fetching a map. Collapse
     # concurrent requests and keep the last successful batch across restarts.
@@ -599,13 +715,17 @@ def region_data(radius, refresh):
     with regional_locks[radius]:
         old = regional_cache.get(key)
         age = time.time() - old['fetched'] if old else None
-        if old and 0 <= age < (90 if refresh else 900) and key not in regional_attempts:
+        if old and 0 <= age < (300 if refresh else 1800) and key not in regional_attempts:
             return old
         if time.monotonic()-regional_attempts.get(key,-1e9) >= 45:
             regional_attempts[key] = time.monotonic()
             try:
-                rows = forecasts([MUSCAT] + REGIONS[radius])
-                new = {'state':'ok', 'points':rows, 'fetched':time.time(),
+                places = [MUSCAT] + REGIONS[radius]
+                try:
+                    rows = forecasts(places + map_samples(radius))
+                except (OSError,ValueError,TypeError,KeyError,IndexError):
+                    rows = forecasts(places)
+                new = {'state':'ok', 'points':rows[:len(places)], 'samples':rows[len(places):], 'fetched':time.time(),
                        'updated':dt.datetime.now(OMAN).strftime('%d %b %H:%M')}
                 with regional_save:
                     regional_cache[key] = new
@@ -954,7 +1074,240 @@ button:active{filter:brightness(1.22)}
 .update-badge[hidden],.update-controls [hidden]{display:none!important}
 @media(max-width:890px){.update-badge{font-size:13px;padding:7px 9px;min-width:0}}
 @media(max-width:540px){.update-badge{font-size:12px;padding:6px}}
-</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><aside class="sidebar" id="tabs"></aside><main class="content" id="content"></main></div><script>
+/* Tablet navigation. Keep the bottom corner clear for WallPanel. */
+.nav-rail{flex:0 0 88px;min-width:0;padding-bottom:72px;background:#111318;border-right:1px solid #30343e;position:relative}
+.nav-rail .sidebar{width:100%;height:100%;position:relative;border:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;touch-action:pan-y;padding:6px 6px 22px;gap:6px}
+.sidebar::-webkit-scrollbar{display:none}
+.nav-rail:after{content:'';position:absolute;bottom:71px;left:0;right:0;height:25px;pointer-events:none;background:linear-gradient(transparent,#111318)}
+.nav-rail .tabbtn{flex:1 0 60px;min-height:60px;max-height:76px;font-size:14px}
+[hidden]{display:none!important}
+/* Home */
+.home-progress .ring-unit{display:flex;flex-flow:row nowrap;height:100%;gap:7px;padding:0 4px}
+.ring-words{flex:none;text-align:left}
+.home-progress .ring-graphic{height:100%;min-width:0}
+.home-progress .ring-name{font-size:19px}
+.home-progress .ring-caption{display:block;font-size:13px;color:#abb5c5;margin-top:5px}
+.home-progress .year-progress{padding:6px 3px 0;margin-top:7px}
+.home-mini[role],.home-weather[role]{cursor:pointer;touch-action:manipulation}
+.home-mini:focus-visible,.home-weather:focus-visible{outline:2px solid var(--blue)}
+.mini-day{position:relative;color:#f1f3f8}
+.mini-day.elapsed{color:#8794a6;font-weight:500}
+.mini-day.current span{background:#354968;outline-color:#a7c6ee}
+.mini-day .day-dash{position:absolute;top:2px;width:19px;height:3px;border-radius:4px;z-index:1}
+.day-dash.blue,.journal .blue:not(.log-day){background:#92bafa}
+.day-dash.red,.journal .red:not(.log-day){background:#d59199}
+.home-mini .mini-head button,.month-toolbar button.btn.small{min-width:65px;height:42px;padding:0;font-size:24px}
+.home-grid>.home-weather{display:flex;flex-direction:column;background:#171a21;border-color:#393f4b;padding:13px 16px;gap:5px}
+.conditions-title,.conditions,.current-stats{display:flex;align-items:center;justify-content:space-between}
+.conditions-title strong{font-size:18px}.conditions-title span{font-size:12px;color:#a7b1c2}
+.conditions{flex:1;justify-content:center;gap:9%;min-height:0}
+.conditions .sky{width:30%;max-width:96px}
+.conditions b{display:block;line-height:1.1;font-size:clamp(36px,6.6vh,66px);letter-spacing:-2px}
+.conditions span:not(.sky){color:#c1cad7;margin-top:4px;font-size:16px}
+.current-stats{padding:12px 0 4px;border-top:1px solid var(--line);gap:5px}
+.current-stats small{color:#aab6c8;font-size:12px;display:block;margin-bottom:5px}
+.current-stats strong{font-size:15px}
+/* Month and Agenda */
+.month-toolbar .section-title{flex:1;text-align:center}
+.hijri-range{display:block;font-size:12px;color:#d5c5a7;margin-top:3px;font-weight:400}
+.calendar-tools,.mark-group,.checkin,.history-head,.csv-actions{display:flex;align-items:center;gap:7px}
+.calendar-tools{margin:10px 0 5px;position:relative}
+.calendar-target{flex:1;text-align:right;font-size:14px;margin-right:5px;color:#bdc5d2}
+.calendar-tools .btn,.mark-group button,.return-now,.values-button{font-weight:700;font-size:14px;min-height:41px;border:1px solid #464d59;border-radius:10px;background:#262b35;padding:8px 12px}
+.hijri-toggle[aria-pressed=true]{background:#493f32;border-color:#a59477;color:#ecdbaf}
+.mark-group .mark-blue,.log-day.blue{background:#2b394c;color:#d2e6ff;border-color:#536e92}
+.mark-group .mark-red,.log-day.red{background:#443339;color:#ffd9dc;border-color:#835b65}
+.mark-group .checked{box-shadow:inset 0 0 0 1px currentColor}
+.mark-group .mark-clear{font-size:13px;font-weight:500;color:#dce0e9}
+.mark-group button:disabled,.csv-actions button:disabled,.csv-review button:disabled{opacity:.38}
+.habit-message:not(:empty){position:absolute;top:100%;left:0;z-index:5;padding:6px;background:#20232c;border-radius:6px}
+.calendar-full .month-grid{grid-template-rows:24px repeat(var(--weeks,6),minmax(32px,1fr));gap:5px}
+.calendar-full .day{position:relative;border-radius:11px;background:#23272f;border:1px solid #393e49}
+.calendar-full .day.blank{visibility:hidden}
+.calendar-full .day.habit-untracked{background:#1b1f26;border-color:#2a303a;color:#909bad}
+.calendar-full .day.habit-blue{background:#303d4d;border-color:#475b71;color:#b6c9df}
+.calendar-full .day.habit-red{background:#433438;border-color:#61494f;color:#dfbcc0}
+.calendar-full .day.today{outline:2px solid #94bbef;outline-offset:-2px;color:#fff}
+.calendar-full .day.selected{outline:2px solid #fff;outline-offset:-2px}
+.calendar-full .day:has(.hijri-day){align-items:flex-start;padding-left:10%}
+.calendar-full .day .hijri-day{position:absolute;right:7%;top:12%;font-weight:500;color:#dbcaab;font-size:12px;margin:0}
+.calendar-full .day .dots{position:absolute;bottom:7%;left:0;right:0;margin:0}
+.agenda-card .agenda-head{min-height:42px;padding:0 1px}
+.agenda-head h2{margin:0}.agenda-scroll{padding:4px 1px}
+.agenda-scroll .agenda-group{border:1px solid #3c4350;background:#222730;border-radius:12px;margin:7px 0 12px;padding:0;overflow:hidden}
+.agenda-group .agenda-date{display:flex;align-items:center;justify-content:space-between;width:100%;margin:0;border:0;padding:11px 12px;background:#303641;color:#fff;font-size:16px;text-align:left;font-weight:700}
+.agenda-date small{color:#c4d4e9;font-size:13px}
+.agenda-event{position:relative;display:flex;align-items:center;gap:10px;padding:11px 10px 11px 16px;border-color:#373f4e}
+.agenda-event:before{content:'';position:absolute;left:6px;top:9px;bottom:9px;width:3px;border-radius:3px;background:#fafafa}
+.agenda-time{font-size:14px;flex:0 0 47px;font-weight:700}.agenda-time small{font-weight:400;font-size:12px;margin-top:2px}
+.agenda-name{overflow-wrap:anywhere;min-width:0;font-weight:500}
+/* Check-in, periods and weekday distribution */
+.journal{height:100%;min-height:435px;display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.15fr);grid-template-rows:auto minmax(205px,1.06fr) minmax(160px,1fr);gap:9px}
+.journal>.card{min-height:0;display:flex;flex-direction:column;padding:14px 17px}
+.journal .checkin{position:relative;grid-column:1/-1;flex-direction:row;padding:10px 15px;gap:12px}
+.selected-date strong{font-size:21px}.selected-date small{color:#afbaca;font-size:14px;margin-left:10px}
+.checkin .mark-group{margin-left:auto}.checkin button{min-width:96px;font-size:16px}
+.checkin .mark-clear,.checkin .return-now{font-size:14px;min-width:59px}
+.run-pair{display:flex;justify-content:space-around;border-bottom:1px solid var(--line);padding-bottom:10px}
+.run-pair>div{flex:1;text-align:center}.run-pair>div+div{border-left:1px solid var(--line)}
+.run-pair strong{display:block;margin-top:3px;font-size:31px;color:#a8ceff;line-height:1.1}
+.run-pair strong span{font-size:16px}
+.journal small{font-size:13px;color:#bdc6d5}
+.period-results{flex:1;min-height:0;display:flex;align-items:center;justify-content:space-evenly;gap:10px;padding-top:9px}
+.score-ring{position:relative;display:grid;place-items:center;background:#363d49;width:clamp(80px,17vh,145px);height:clamp(80px,17vh,145px);border-radius:50%}
+.score-ring:before{content:'';position:absolute;inset:10%;border-radius:50%;background:#171a21}
+.score-ring strong{position:relative;font-size:clamp(18px,3.3vh,30px)}
+.breakdown{width:46%;font-size:14px}.breakdown>div{margin-top:7px;background:none!important;display:flex;align-items:center;gap:7px;color:#cad3df}
+.breakdown>div b{margin-left:auto;color:white}
+.breakdown i{height:9px;width:9px;background:#535c6a;border-radius:50%}
+.breakdown .red i{background:#d59199}.breakdown .blue i{background:#92bafa}
+.journal h2{margin:0;font-size:18px}.history-head{justify-content:space-between}
+.history-head .segments button{padding:5px 10px;font-size:13px;min-height:32px}
+.history-cells{display:grid;flex:1;min-height:0;grid-template-columns:repeat(7,minmax(0,1fr));grid-template-rows:20px;grid-auto-rows:1fr;gap:5px;margin-top:7px}
+.history-cells small{text-align:center;align-self:center}
+.log-day{border-radius:8px;padding:0;font-size:16px;border:1px solid #3a414d;background:#22272f;color:#a9b4c6;font-weight:600}
+.log-day.picked-day{outline:2px solid #fff;outline-offset:-2px}
+.month-bars{flex:1;display:grid;grid-template-rows:repeat(6,1fr);margin-top:8px}
+.journal-row{display:grid;grid-template-columns:36px 1fr 44px;align-items:center;gap:8px;font-size:14px}
+.journal-row b{text-align:right;font-size:13px}
+.split-bar,.weekday-bar{display:flex;overflow:hidden;background:#333944;border-radius:5px}
+.split-bar{height:11px}.weekday-bar{width:50%;max-width:38px;flex-direction:column;flex:1;margin:5px 0}
+.week-bars{display:flex;flex:1;min-height:0;gap:5px;margin:12px 0 6px}
+.week-bars>div{flex:1;display:flex;flex-direction:column;align-items:center;font-size:13px}
+.record-note{color:#aeb9ca;text-align:center;font-size:12px}
+.csv-info,.csv-review:not(:empty){background:#232c39;padding:13px;border-radius:10px;margin-bottom:12px;overflow-wrap:anywhere}
+.csv-actions{flex-wrap:wrap;margin:12px 0}
+.csv-review label{display:flex;align-items:center;font-size:14px;margin-bottom:10px;gap:10px}
+.control-room .csv-review input{width:22px;min-height:22px;flex-shrink:0}
+.csv-review p{font-size:14px}
+/* Shaded forecast field and quiet city selection */
+.field-map,.flow-map{position:absolute;pointer-events:none}
+.field-map{left:50%;top:50%;transform:translate(-50%,-50%)}
+.flow-map{left:0;top:0;width:100%;height:100%}
+.compass,.map-scale{z-index:1}
+.atlas .pin:not(.picked):before{background:#d9e4ed;box-shadow:0 0 0 1.5px #132436;opacity:.88;height:6px;width:6px;top:11px;left:11px}
+.atlas .pin.picked .map-label{background:#17212e;border-color:#a1c8f6}
+.map-card,.location-card,.time-strip,.legend{background:#171a21;border-color:#393f4b}
+.legend{padding:11px 14px;gap:10px;font-size:13px}
+.legend .ramp{width:31%;height:7px;border-radius:6px}
+.values-button{order:3;min-height:44px;padding:8px 14px}
+.values-button[aria-pressed=true]{background:#294a72;border-color:var(--blue)}
+.wx-toolbar{justify-content:flex-start}.wx-toolbar .segments:nth-of-type(2){margin-left:auto}
+.location-card{padding:16px}
+.detail-stats{background:none;gap:7px;overflow:visible}
+.detail-stats>div{background:#222730;border-radius:9px;padding:10px}
+.detail-stats strong{font-size:16px}.peak{color:#bdc7d6}
+.wx-caption{border-top:1px solid var(--line);padding-top:12px}
+.place.selected{background:#29384d}
+.wx-foot{font-size:11px}.time-strip{gap:8px}
+@media(max-height:670px),(max-width:950px){
+ .journal>.card{padding:10px 12px}.journal .checkin{padding:7px 12px}
+ .score-ring{width:clamp(77px,15vh,100px);height:clamp(77px,15vh,100px)}
+ .run-pair strong{font-size:26px}.breakdown{font-size:13px}.breakdown>div{margin-top:5px}
+ .journal h2{font-size:17px}.journal-row{font-size:13px}
+ .history-cells{gap:4px;margin-top:4px}.history-head .segments button{min-height:30px}
+ .location-card{padding:11px}.detail-stats>div{padding:8px}.wx-caption{margin-top:10px;padding-top:9px}
+ .month-toolbar button.btn.small,.home-mini .mini-head button{min-width:56px;min-height:36px;height:36px}
+ .mini-day span{height:80%;max-height:26px;max-width:27px}.mini-day .day-dash{height:2px;top:0}
+ .calendar-tools{margin:7px 0 3px}.calendar-tools button,.calendar-tools .btn{font-size:13px;padding:6px 9px;min-height:37px}
+ .calendar-full .day-num{font-size:20px}.calendar-full .day .hijri-day{font-size:11px}
+ .home-progress .ring-name{font-size:17px}.home-progress .ring-caption{font-size:12px}
+ .home-grid>.home-weather{padding:11px 12px}
+}
+@media(max-height:560px),(max-width:900px){
+ .home-progress .ring-unit{padding:0 2px;gap:5px}.home-progress .ring-name{font-size:15px}.home-progress .ring-caption{font-size:11px}
+ .calendar-tools,.mark-group{gap:4px}.calendar-target{font-size:12px;margin-right:0}
+ .calendar-tools button,.calendar-tools .btn{font-size:12px;padding:5px 7px;min-height:34px}
+ .calendar-full .day-num{font-size:17px}.calendar-full .day .hijri-day{font-size:10px}
+ .calendar-full .day .dot{height:4px;width:4px}.calendar-full .month-grid{gap:3px}
+ .calendar-full .month-card{padding:8px}.calendar-full .day:has(.hijri-day){padding-left:7%}
+ .calendar-full .month-toolbar .section-title{font-size:17px}
+ .conditions-title strong{font-size:16px}.current-stats small{font-size:11px}.current-stats strong{font-size:13px}
+ .current-stats{padding:7px 0 2px}.conditions span:not(.sky){font-size:14px}
+ .location-card{padding:9px}.detail-stats>div{padding:6px}.detail-stats strong{font-size:14px}
+ .wx-caption{margin:7px 0 3px;padding-top:7px}.peak{font-size:11px}
+ .journal{min-height:390px;gap:7px;grid-template-rows:auto minmax(165px,1.1fr) minmax(144px,1fr)}
+ .journal>.card{padding:8px 10px}.journal .checkin{padding:5px 10px}
+ .journal .checkin button{font-size:14px;min-height:38px}
+ .journal small,.breakdown,.journal-row b,.week-bars>div,.record-note{font-size:12px}
+ .history-head .segments button{min-height:25px;font-size:12px}
+ .history-cells{grid-template-rows:16px;gap:3px}.log-day{font-size:14px}
+ .week-bars{margin:6px 0}.run-pair{padding-bottom:6px}.month-bars{margin-top:5px}
+ .run-pair strong{font-size:23px}.split-bar{height:8px}
+ .agenda-date,.agenda-name{font-size:14px}.agenda-time{font-size:13px;flex-basis:41px}
+}
+@media(max-width:740px){
+ .nav-rail{flex-basis:75px}.nav-rail .tabbtn{font-size:13px}
+ .mini-head h2{font-size:14px!important}.home-mini .mini-head button{min-width:40px;height:34px}
+ .calendar-full{grid-template-columns:1fr;grid-template-rows:460px minmax(280px,1fr);height:auto}
+ .journal{height:auto;grid-template-columns:1fr;grid-template-rows:auto 215px 245px 200px 210px}
+ .journal .checkin{flex-wrap:wrap;gap:6px}.journal .checkin button{min-width:0;padding:8px 10px}
+ .selected-date small{display:none}.journal .checkin .mark-group{margin-left:auto}
+ .home-progress .ring-unit{flex-direction:column}.home-progress .ring-words{text-align:center}
+ .home-progress .ring-graphic{flex:1;width:100%}
+ .setting-menu{display:grid;grid-template-columns:repeat(3,1fr)}
+ .wx-toolbar{gap:4px;flex-wrap:wrap}.values-button{font-size:12px;padding:6px 9px}
+}
+@media(orientation:portrait) and (min-width:541px) and (max-width:1000px){
+ .home-grid>.home-weather{display:grid;grid-template-rows:auto 1fr;grid-template-columns:1fr 1fr;padding:14px 19px}
+ .conditions-title{grid-column:1/-1}.current-stats{flex-direction:column;gap:12px;border:0;padding:0;width:100%}
+ .current-stats>div{display:flex;align-items:center;justify-content:space-between;width:90%;border-bottom:1px solid #343b47;padding-bottom:9px}
+ .current-stats small{margin:0;font-size:14px}.current-stats strong{font-size:16px}
+ .home-progress .ring-unit{flex-direction:column}.home-progress .ring-words{text-align:center}.home-progress .ring-graphic{width:100%}
+ .calendar-full{height:100%;grid-template-columns:1fr;grid-template-rows:minmax(420px,1.4fr) minmax(250px,1fr)}
+ .journal{height:100%;grid-template-columns:1fr 1fr;grid-template-rows:auto 1fr 1.25fr 1fr;min-height:715px}
+ .journal .run-card,.journal .history{grid-column:1/-1}
+ .score-ring{width:116px;height:116px}
+ .location-card{grid-template-rows:40px 33px 1fr 24px;padding:10px}
+ .wx-caption{border:0}
+}
+@media(max-width:540px){
+ .nav-rail{flex-basis:66px}.nav-rail .tabbtn{font-size:11px}.calendar-tools{flex-wrap:wrap}
+ .wx-toolbar .segments{flex:auto}.wx-toolbar .segments button{padding:6px 2px;min-width:36px}
+ .calendar-full .day .hijri-day{font-size:9px;position:static}.calendar-full .day{align-items:center!important}
+ .home-grid>.home-weather{min-height:230px}.journal .checkin .mark-group{width:100%}
+ .calendar-full .month-toolbar .btn.small{min-width:40px}
+}
+/* Keep small screens legible and leave a little space above each marker. */
+.nav-rail .tabbtn{flex-basis:57px;min-height:57px}
+.mini-day .day-dash{top:calc(50% - 12px);height:3px;width:16px}
+.mini-day span{transform:translateY(2px)}
+.mini-day.current span{height:69%;max-height:24px}
+.calendar-full .day.with-hijri{align-items:flex-start;padding-left:9%}
+.calendar-full .day .hijri-day{right:8%;font-variant-numeric:tabular-nums}
+.hijri-day.month-start{font-weight:bold;border-bottom:1px solid currentColor}
+.current-stats>div{white-space:nowrap}
+.journal .selected-date small{display:inline}
+@media(max-height:545px){
+ .mini-day .day-dash{top:1px;height:2px;width:14px}
+ .mini-day span{font-size:14px;transform:translateY(2px)}
+ .mini-day.current span{height:76%}
+ .home-grid .home-mini{padding:7px}
+ .calendar-full .day.with-hijri .day-num{transform:translateY(2px)}
+ .home-progress .year-ends{display:none}
+}
+@media(max-width:740px) and (min-width:651px) and (orientation:landscape){
+ .calendar-full{height:100%;min-height:390px;grid-template-columns:minmax(0,1.4fr) minmax(0,.86fr);grid-template-rows:1fr}
+ .journal{height:100%;grid-template-columns:1fr 1.1fr;grid-template-rows:auto minmax(172px,1.1fr) minmax(140px,1fr)}
+ .journal .checkin .mark-group{margin-left:auto}
+ .history-head .segments button{padding:4px}
+ .run-pair strong{font-size:21px}
+ .calendar-tools button,.calendar-tools .btn{padding:4px;font-size:11px}
+ .calendar-full .day .hijri-day{font-size:9px}
+ .mini-day span{font-size:13px}.current-stats{gap:2px}
+ .home-grid>.home-weather{padding:7px}
+ .conditions-title span{font-size:10px}.current-stats small{font-size:10px}
+ .home-progress .ring-unit{flex-direction:row}.home-progress .ring-words{text-align:left}
+ .home-progress .ring-name{font-size:14px}.home-progress .ring-caption{font-size:10px}
+ .year-labels{font-size:11px}
+}
+@media(max-width:740px) and (orientation:portrait){
+ .week-bars{gap:2px}.week-bars>div,.week-bars small{font-size:10px}
+ .current-stats{justify-content:space-evenly}
+}
+@media(max-width:540px){.journal .selected-date small{display:none}}
+
+</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><script>
 (function(){
 var tabs=['Home','Calendar','Timeline','Weather','Trello','Tracker','AI'];
 var tab='Home';
@@ -992,7 +1345,14 @@ function symbol(name){
 }
 
 document.getElementById('settingsBtn').innerHTML=symbol('Settings');
-function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));add(b,'span',undefined,'tabicon').innerHTML=symbol(t);add(b,'span',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;content.scrollTop=0;render()}})}
+function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');var oldY=nav.scrollTop;clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));add(b,'span',undefined,'tabicon').innerHTML=symbol(t);add(b,'span',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;content.scrollTop=0;render()}});
+ nav.scrollTop=oldY;
+ if(nav.dataset.active!==tab){
+   nav.dataset.active=tab;var active=nav.querySelector('.active');
+   if(active&&active.offsetTop+active.offsetHeight>nav.scrollTop+nav.clientHeight-16)nav.scrollTop=active.offsetTop+active.offsetHeight-nav.clientHeight+20;
+   if(active&&active.offsetTop<nav.scrollTop)nav.scrollTop=active.offsetTop
+ }
+}
 var miniMonth=new Date();miniMonth=new Date(miniMonth.getFullYear(),miniMonth.getMonth(),1);
 function todayEntries(d){var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1),today=dateKey(now);return (d.agenda||[]).filter(function(e){if(e.all_day)return e.day===today||(e.start<=today&&e.end&&e.end>today);if(!e.start)return false;var a=new Date(e.start),b=new Date(e.end||e.start);return a<de&&(b>ds||a>=ds)});}
 function eventColor(e,i){var colors=[['#9bc3ff','#294a72'],['#82e4b3','#28513f'],['#ffbc79','#69462b'],['#c7a5ff','#4e3869'],['#ff9299','#67333e'],['#7bd8df','#254f57']];if(e.color&&/^#[0-9a-f]{6}$/i.test(e.color))return [e.color,'#252a34'];return colors[i%colors.length];}
@@ -1056,31 +1416,28 @@ function sky(parent,d,cls){
  wrap.innerHTML='<svg aria-hidden="true" viewBox="0 0 64 64">'+art+'</svg>';wrap.title=state[0]
 }
 function metric(p,name,value){var a=add(p,'div');add(a,'small',name);add(a,'strong',value);return a}
-function forecastStrip(parent,d,count){
- var strip=add(parent,'div',undefined,'forecast-strip');
- d.hours.slice(0,count).forEach(function(h){
-   var a=add(strip,'div');add(a,'small',h.time.slice(11,16));sky(a,h,'tiny-sky');add(a,'b',temperature(h.temp))
- })
+function tileLink(c,label,run){
+ c.tabIndex=0;c.setAttribute('role','link');c.setAttribute('aria-label',label);
+ c.onclick=function(e){if(!e.target.closest('button'))run(e.target)};
+ c.onkeydown=function(e){if(e.target===c&&(e.key==='Enter'||e.key===' ')){e.preventDefault();run(c)}}
 }
 function renderWeather(w){
  var d=data.weather||{state:'loading'};
- var go=button(w,'Muscat','city-link',function(){tab='Weather';city='Muscat';hour=0;render()});
- add(go,'span','Weather  ›');go.setAttribute('aria-label','Open Muscat weather map');w.onclick=function(e){if(!go.contains(e.target))go.click()};
- if(!d.hours){add(w,'div',d.state==='loading'?'Checking the forecast…':'Weather unavailable. Tap Refresh to retry.','empty');return}
- var hero=add(w,'div',undefined,'sky-hero');
- sky(hero,d);add(hero,'strong',temperature(d.temp),'degrees');
- var details=add(hero,'div');add(details,'b',condition(d)[0]);add(details,'small','↑ '+temperature(d.high)+'   ↓ '+temperature(d.low));
- var grid=add(w,'div',undefined,'wx-metrics');
- metric(grid,'Humidity',percent(d.humidity));metric(grid,'Wind',speed(d.wind)+' '+pref.wind);
- metric(grid,'Precip. by '+d.hours[0].time.slice(11,16),percent(d.hours[0].chance));
- if(pref.hours==='show')forecastStrip(w,d,4);else w.classList.add('no-hours');
- add(w,'div',(d.state==='stale'?'Cached · '+(d.updated||''):'Open-Meteo · '+d.time.slice(11,16)+' GST'),d.state==='stale'?'stamp cached':'stamp')
+ tileLink(w,'Open Muscat weather',function(){tab='Weather';city='Muscat';hour=0;content.scrollTop=0;render()});
+ var head=add(w,'div',undefined,'conditions-title');add(head,'strong','Muscat');
+ if(!d.hours){add(w,'div',d.state==='loading'?'Checking weather…':'Weather unavailable. Tap Refresh to retry.','empty');return}
+ add(head,'span',d.state==='stale'?'Cached · '+d.updated:d.time.slice(11,16)+' GST',d.state==='stale'?'cached':'');
+ var hero=add(w,'div',undefined,'conditions');
+ sky(hero,d);var info=add(hero,'div');add(info,'b',temperature(d.temp));add(info,'span',condition(d)[0]);
+ var metrics=add(w,'div',undefined,'current-stats');
+ metric(metrics,'Humidity',percent(d.humidity));metric(metrics,'Wind '+windFrom(d.direction),speed(d.wind)+' '+pref.wind);
+ metric(metrics,'Rain · '+d.interval+' min',amount(d.rain)+' mm')
 }
 function loadMap(force){
  var r=radius,now=Date.now();
  if(pending[r]||(!force&&requestAt[r]&&now-requestAt[r]<(mapStatus[r]==='ok'?300000:60000)))return;
  requestAt[r]=now;pending[r]=true;
- var xhr=new XMLHttpRequest();xhr.open('GET','/api/weather/'+r+(force?'?refresh=1':''));xhr.timeout=18000;
+ var xhr=new XMLHttpRequest();xhr.open('GET','/api/weather/'+r+(force?'?refresh=1':''));xhr.timeout=25000;
  function finish(resp){
    pending[r]=false;
    if(resp&&resp.points&&resp.points.length){batches[r]=resp;mapStatus[r]=resp.state}
@@ -1107,13 +1464,91 @@ function paintValue(p,d){
  add(p,'b',reading(d));p.style.color=ink(d)
 }
 function chooseCity(p){city=p.name;renderQuiet()}
+var showReadings=false;
+function colorScale(v){
+ var stops=layer==='temp'?[-10,5,15,23,29,36,44]:layer==='wind'?[0,8,15,23,35,50,75]:layer==='chance'?[0,10,25,40,60,80,100]:[0,.1,.3,.8,2,5,10];
+ var colors=layer==='temp'?[[115,87,207],[70,132,240],[43,194,206],[85,197,151],[240,207,91],[246,130,68],[232,69,91]]:
+ layer==='wind'?[[25,74,119],[23,131,174],[59,183,163],[132,211,119],[238,200,80],[248,113,96],[224,100,202]]:
+ [[30,73,117],[58,129,242],[65,199,255],[91,232,177],[254,210,81],[234,129,148],[181,101,247]];
+ var i=0;while(i<5&&v>stops[i+1])i++;
+ var f=Math.max(0,Math.min(1,(v-stops[i])/(stops[i+1]-stops[i])));
+ return colors[i].map(function(c,k){return c+(colors[i+1][k]-c)*f})
+}
+function fieldMap(area,points){
+ var canvas=add(area,'canvas',undefined,'field-map'),ctx=canvas.getContext('2d');
+ var values=points.concat((batches[radius]||{}).samples||[]).map(function(p){
+   var d=frame(p),angle=(d.direction+180)*Math.PI/180;
+   return {x:p.x/radius,y:p.y/radius,v:d[layer],u:d.wind*Math.sin(angle),w:-d.wind*Math.cos(angle)}
+ }).filter(function(s){return s.v!=null});
+ function sample(x,y){
+   var sum=0,v=0,u=0,w=0,min=Infinity;
+   for(var i=0;i<values.length;i++){
+     var p=values[i],dx=p.x-x,dy=p.y-y,d=dx*dx+dy*dy+.001;
+     min=Math.min(min,d);
+     var weight=1/(d*d);
+     sum+=weight;v+=p.v*weight;u+=p.u*weight;w+=p.w*weight
+   }
+   return {v:v/sum,u:u/sum,w:w/sum,dist:Math.sqrt(min)}
+ }
+ var wind=add(area,'canvas',undefined,'flow-map');
+ function draw(){
+   if(!area.clientWidth||!area.clientHeight||!values.length)return;
+   var width=area.clientWidth,height=area.clientHeight,scale=Math.min(width,height)/2.208;
+   var size=120;canvas.width=canvas.height=size;
+   canvas.style.width=canvas.style.height=2*scale+'px';
+   var img=ctx.createImageData(size,size);
+   for(var i=0;i<size*size;i++){
+     var x=2*(i%size+.5)/size-1,y=2*(Math.floor(i/size)+.5)/size-1,r=Math.sqrt(x*x+y*y);
+     if(r>1)continue;
+     var f=sample(x,y),v=f.v,clr=colorScale(v),opacity=layer==='rain'?Math.min(.88,1.4*Math.sqrt(v)):layer==='chance'? .08+.008*v : .70;
+     var off=i*4;
+     for(var k=0;k<3;k++)img.data[off+k]=clr[k];
+     img.data[off+3]=255*opacity*Math.min(1,(1-r)*22,Math.max(0,(.62-f.dist)*3.8))
+   }
+   ctx.putImageData(img,0,0);
+   wind.width=width;wind.height=height;
+   var g=wind.getContext('2d');
+   if(layer==='wind'){
+     g.lineCap='round';
+     var lineCount=Math.min(180,Math.floor(scale*.77));for(var j=0;j<lineCount;j++){
+       var a=2.399963*j,m=.96*Math.sqrt((j+.5)/lineCount),px=m*Math.cos(a),py=m*Math.sin(a);
+       var f=sample(px,py);if(f.v<1||f.dist>.52)continue;
+       var len=8+Math.min(26,f.v*.8),steps=7;
+       for(var k=0;k<steps;k++){
+         f=sample(px,py);var dir=Math.atan2(f.w,f.u);
+         var xx=width/2+px*scale,yy=height/2+py*scale;
+         px+=Math.cos(dir)*len/steps/scale;py+=Math.sin(dir)*len/steps/scale;
+         if(px*px+py*py>1)break;
+         g.strokeStyle='rgba(229,251,255,'+(.13+.107*k)+')';g.lineWidth=.65+k*.15;
+         g.beginPath();g.moveTo(xx,yy);g.lineTo(width/2+px*scale,height/2+py*scale);g.stroke();
+         if(k===steps-1){g.beginPath();g.arc(width/2+px*scale,height/2+py*scale,1.5,0,Math.PI*2);g.fillStyle='#edffff';g.fill()}
+       }
+     }
+   }
+   if(layer==='rain'||layer==='chance'){
+     var placed=[];
+     values.slice().sort(function(a,b){return b.v-a.v}).forEach(function(v){
+       if(v.v<(layer==='chance'?30:.05))return;
+       var x=width/2+v.x*scale,y=height/2+v.y*scale;
+       if(placed.some(function(a){return Math.abs(a[0]-x)<42&&Math.abs(a[1]-y)<36}))return;
+       placed.push([x,y]);g.save();g.translate(x,y-9);
+       g.fillStyle='#e0f4ff';g.shadowColor='#15364e';g.shadowBlur=4;
+       g.beginPath();g.arc(-6,-4,4,0,Math.PI*2);g.arc(0,-7,6,0,Math.PI*2);g.arc(6,-4,4,0,Math.PI*2);g.fill();
+       g.lineWidth=2;g.strokeStyle='#bceaff';g.lineCap='round';
+       for(var n=-5;n<=6;n+=5){g.beginPath();g.moveTo(n,2);g.lineTo(n-2,6);g.stroke()}g.restore()
+     })
+   }
+ }
+ return draw
+}
+
 function renderMap(parent,points){
  var area=add(parent,'div',undefined,'atlas');
  var paths=geography[radius];
  area.innerHTML='<svg class="basemap" preserveAspectRatio="xMidYMid meet" viewBox="-552 -552 1104 1104" aria-hidden="true">'+
  '<path fill="#263c49" fill-rule="evenodd" stroke="#4c7081" stroke-width="1.8" d="'+paths[0]+'"/><path fill="none" stroke="#55717d" stroke-width="1.6" d="'+paths[1]+'"/>'+
  '<g fill="none" stroke="#74d9ea"><circle r="500" stroke-width="2.4" stroke-opacity=".62"/><circle r="250" stroke-width="2" stroke-opacity=".42" stroke-dasharray="8 10"/><path d="M0 -500V500M-500 0H500" stroke-width="1.5" opacity=".32" stroke-dasharray="5 9"/></g></svg>';
- var compass=add(area,'div','N','compass');add(compass,'span','▲');
+ var paint=fieldMap(area,points);var compass=add(area,'div','N','compass');add(compass,'span','▲');
  add(area,'div',radius==='500'?'250 / 500 km':'2,500 / 5,000 km','map-scale');
  var ordered=points.slice().sort(function(a,b){return (a.name===city?-1:b.name===city?1:a.km-b.km)});
  var markers=ordered.map(function(p){
@@ -1128,10 +1563,14 @@ function renderMap(parent,points){
  // Fit labels around their projected city dots without moving the dots.
  function arrange(){
    if(!area.parentNode||!document.body.contains(area))return;
-   var w=area.clientWidth,h=area.clientHeight,scale=Math.min(w,h)/2.208/Number(radius);
+   paint();var w=area.clientWidth,h=area.clientHeight,scale=Math.min(w,h)/2.208/Number(radius);
    var boxes=[],dots=markers.map(function(m){return [w/2+scale*m.p.x,h/2+scale*m.p.y]});
    markers.forEach(function(m,i){
      var x=dots[i][0],y=dots[i][1],dx,dy,hit,l,t;
+     if(!showReadings&&m.p.name!==city){
+       m.pin.style.left=x+'px';m.pin.style.top=y+'px';
+       m.label.style.visibility=m.line.style.visibility='hidden';return
+     }
      m.pin.style.left=x+'px';m.pin.style.top=y+'px';
      var width=m.label.offsetWidth,height=m.label.offsetHeight;
      var side=x>w/2?1:-1;
@@ -1194,7 +1633,8 @@ function renderAtlas(){
  loadMap(false);units.wind=pref.wind;
  var page=add(content,'section',undefined,'weather-page');
  var bar=add(page,'div',undefined,'wx-toolbar');
- add(bar,'h2','Weather');
+ var labels=button(bar,'Values','values-button',function(){showReadings=!showReadings;renderQuiet()});
+ labels.setAttribute('aria-pressed',String(showReadings));
  segments(bar,layers,layer,function(k){layer=k;renderQuiet()},'Weather layer');
  segments(bar,scales,radius,function(k){radius=k;city='Muscat';render()},'Radius around Muscat');
  var body=add(page,'div',undefined,'wx-body'),left=card(body,null,'map-card'),side=card(body,null,'location-card');
@@ -1210,8 +1650,16 @@ function renderAtlas(){
    var legend=add(left,'div',undefined,'legend');
    var unit=layer==='chance'?'Precipitation · 1 h':layer==='rain'?'Rain · mm / '+(hour?'1 h':main.interval+' min'):layer==='wind'?'Wind · '+pref.wind:'Temperature · °'+pref.temp;
    add(legend,'b',unit);
-   var keys=layer==='chance'?[[0,'<20%'],[20,'20%+'],[60,'60%+']]:layer==='rain'?[[0,'Dry'],[1,'<2'],[2,'2+']]:layer==='wind'?[[0,'<'+speed(20)],[20,speed(20)+'+'],[40,speed(40)+'+']]:[[12,'<'+temperature(23)],[23,temperature(23)+'+'],[35,temperature(35)+'+']];
-   keys.forEach(function(k){var row={};row[layer]=k[0];add(legend,'span','● '+k[1]).style.color=ink(row)});
+   var limits=layer==='temp'?[-10,44]:layer==='wind'?[0,75]:layer==='rain'?[0,10]:[0,100];
+   function scaleLabel(v){return layer==='temp'?temperature(v):layer==='wind'?speed(v):v+(layer==='chance'?'%':'')}
+   add(legend,'span',scaleLabel(limits[0]));
+   var ramp=add(legend,'i',undefined,'ramp'),colors=[];
+   for(var index=0;index<=20;index++){
+     var v=limits[0]+(limits[1]-limits[0])*index/20;
+     colors.push('rgb('+colorScale(v).map(Math.round).join(',')+')')
+   }
+   ramp.style.background='linear-gradient(90deg,'+colors.join(',')+')';
+   add(legend,'span',scaleLabel(limits[1]));
    renderMap(left,points);
    var hours=add(left,'div',undefined,'time-strip');
    [0,1,3,6,12].forEach(function(n){
@@ -1231,7 +1679,7 @@ function renderAtlas(){
  var status=pending[radius]?'Updating…':batch?(state==='ok'?'':'Cached · ')+batch.updated+' GST':'Offline';
  add(foot,'span',status,state!=='ok'?'cached':'');
  if(main&&hour)add(foot,'span',(frame(main).time.slice(0,10)===main.time.slice(0,10)?'Forecast':'Next day')+' · '+frame(main).time.slice(11,16)+' GST');
- var credit=add(foot,'span','City forecasts · ');
+ var credit=add(foot,'span','Interpolated estimates · ');
  var link=add(credit,'a','Open-Meteo');link.href='https://open-meteo.com/';link.target='_blank';link.rel='noopener noreferrer';
  add(credit,'span',' · Natural Earth')
 }
@@ -1246,7 +1694,7 @@ function monthKey(d){return dateKey(d).slice(0,7)}
 function parseDay(s){var p=s.split('-');return new Date(+p[0],+p[1]-1,+p[2])}
 function monthDays(d){return new Date(d.getFullYear(),d.getMonth()+1,0).getDate()}
 function weekCount(d){return Math.ceil((d.getDay()+monthDays(d))/7)}
-function dayStatus(key){var marks=habitState.marks||{};if(marks[key])return marks[key];var today=dateKey(new Date());return habitState.start&&key>=habitState.start&&key<today?'blue':''}
+function dayStatus(key){return (habitState.marks||{})[key]||''}
 function hijriText(d,full){ // Civil/tabular Islamic calendar, independent of network and WebView Intl support.
  var jd=Math.floor(Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())/86400000)+2440587.5;
  var epoch=1948439.5, year=Math.floor((30*(jd-epoch)+10646)/10631);
@@ -1256,24 +1704,224 @@ function hijriText(d,full){ // Civil/tabular Islamic calendar, independent of ne
  var names=['Muh','Saf','Rab I','Rab II','Jum I','Jum II','Raj','Sha','Ram','Shaw','Dhu Q','Dhu H'];
  return day+' '+names[m-1]+(full?' '+year+' AH':'');
 }
-function renderMini(mini){var h=add(mini,'div',undefined,'mini-head');var prev=add(h,'button','‹','btn small');prev.setAttribute('aria-label','Previous mini calendar month');var title=add(h,'h2');var next=add(h,'button','›','btn small');next.setAttribute('aria-label','Next mini calendar month');var mg=add(mini,'div',undefined,'mini-grid');function draw(){clear(mg);title.textContent=miniMonth.toLocaleDateString('en-GB',{month:'long',year:'numeric'});['S','M','T','W','T','F','S'].forEach(function(w){add(mg,'div',w,'mini-weekday')});var now=dateKey(new Date()),weeks=weekCount(miniMonth);mg.style.gridTemplateRows='repeat('+(weeks+1)+',minmax(0,1fr))';for(var j=0;j<weeks*7;j++){var d=new Date(miniMonth.getFullYear(),miniMonth.getMonth(),j-miniMonth.getDay()+1),out=d.getMonth()!==miniMonth.getMonth(),key=dateKey(d),current=key===now;var cell=add(mg,'div',undefined,'mini-day'+(out?' out':current?' current':key<now?' elapsed':''));add(cell,'span',String(d.getDate()))}}prev.onclick=function(){miniMonth.setMonth(miniMonth.getMonth()-1);draw()};next.onclick=function(){miniMonth.setMonth(miniMonth.getMonth()+1);draw()};draw()}
+function renderMini(mini){var h=add(mini,'div',undefined,'mini-head');var prev=add(h,'button','‹','btn small');prev.setAttribute('aria-label','Previous mini calendar month');var title=add(h,'h2');var next=add(h,'button','›','btn small');next.setAttribute('aria-label','Next mini calendar month');var mg=add(mini,'div',undefined,'mini-grid');function draw(){clear(mg);title.textContent=miniMonth.toLocaleDateString('en-GB',{month:'long',year:'numeric'});['S','M','T','W','T','F','S'].forEach(function(w){add(mg,'div',w,'mini-weekday')});var now=dateKey(new Date()),weeks=weekCount(miniMonth);mg.style.gridTemplateRows='repeat('+(weeks+1)+',minmax(0,1fr))';for(var j=0;j<weeks*7;j++){var d=new Date(miniMonth.getFullYear(),miniMonth.getMonth(),j-miniMonth.getDay()+1),out=d.getMonth()!==miniMonth.getMonth(),key=dateKey(d),current=key===now;var cell=add(mg,'div',undefined,'mini-day'+(out?' out':current?' current':key<now?' elapsed':''));if(!out){cell.dataset.key=key;var mark=dayStatus(key);if(mark)add(cell,'i',undefined,'day-dash '+mark)}
+ add(cell,'span',String(d.getDate()))}}prev.onclick=function(){miniMonth.setMonth(miniMonth.getMonth()-1);draw()};next.onclick=function(){miniMonth.setMonth(miniMonth.getMonth()+1);draw()};draw();
+ tileLink(mini,'Open calendar',function(node){
+   calendarMonth=new Date(miniMonth);var day=node.closest('.mini-day');selectedDay=day&&day.dataset.key||'';
+   tab='Calendar';content.scrollTop=0;render()
+ })
+}
 function renderTasks(panel){var d=data.trello||{state:'loading'};if(!statusMessage(panel,d))return;var today=dateKey(new Date()),items=[];(d.lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){if(c.due&&!c.done){var due=new Date(c.due);if(!isNaN(due.getTime())&&dateKey(due)===today)items.push({name:c.name,list:l.name,due:due})}})});items.sort(function(a,b){return a.due-b.due});if(!items.length)add(panel,'p','No open cards due today.','empty');items.forEach(function(c){var row=add(panel,'div',undefined,'list-item task-row');add(row,'div',c.name,'task-title');add(row,'div',localTime(c.due)+' · '+c.list,'muted')});}
 function monthRequest(force){var key=monthKey(calendarMonth),old=monthViews[key],generation=monthGeneration;if(monthPending[key]||(!force&&old&&Date.now()-old.at<300000))return;monthPending[key]=true;var x=new XMLHttpRequest();x.open('GET','/api/month?month='+key);x.timeout=25000;function finish(result){if(generation!==monthGeneration)return;delete monthPending[key];monthViews[key]={data:result,at:Date.now()};var keys=Object.keys(monthViews);if(keys.length>12)delete monthViews[keys[0]];if(tab==='Calendar'&&monthKey(calendarMonth)===key)renderQuiet()};x.onload=function(){try{finish(JSON.parse(x.responseText))}catch(e){finish({state:'error'})}};x.onerror=x.ontimeout=function(){finish({state:'error'})};x.send()}
 function dayEvents(items,key){var d=parseDay(key),end=new Date(d.getFullYear(),d.getMonth(),d.getDate()+1),next=dateKey(end);return items.filter(function(e){if(e.all_day)return (e.start||e.day)<next&&(e.end?e.end>key:e.day===key);if(!e.start)return e.day===key;var a=new Date(e.start),b=new Date(e.end||e.start);return a<end&&(b>d||a>=d)})}
 function trackerWrite(path,payload,msg,after){if(habitBusy)return;habitBusy=true;msg.textContent='Saving…';saveJson(path,payload,function(r){habitBusy=false;if(r.ok){habitState=r.habits;after()}else{msg.textContent=r.error||'Could not save.';msg.className='error'}})}
 function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap calendar-full');var monthCard=card(wrap,null,'month-card');var head=add(monthCard,'div',undefined,'month-toolbar');var label=add(head,'div',calendarMonth.toLocaleDateString('en-GB',{month:'long',year:'numeric'}),'section-title');var arrows=add(head,'div',undefined,'month-arrows');var prev=add(arrows,'button','‹','btn small');prev.setAttribute('aria-label','Previous month');var next=add(arrows,'button','›','btn small');next.setAttribute('aria-label','Next month');function move(n){var d=new Date(calendarMonth.getFullYear(),calendarMonth.getMonth()+n,1);if(d.getFullYear()<1900||d.getFullYear()>2100)return;calendarMonth=d;selectedDay='';render()};prev.onclick=function(){move(-1)};next.onclick=function(){move(1)};
- var controls=add(monthCard,'div',undefined,'habit-controls');var target=selectedDay||dateKey(new Date());var targetLabel=add(controls,'div',selectedDay?parseDay(selectedDay).toLocaleDateString('en-GB',{day:'numeric',month:'short'})+' selected':'Today','habit-target');var blue=add(controls,'button','Blue ✓','btn small mark-blue');var red=add(controls,'button','Red ×','btn small mark-red');var hij=add(controls,'button',habitState.hijri?'Hijri: on':'Hijri: off','btn small hijri-toggle');hij.setAttribute('aria-pressed',String(!!habitState.hijri));var msg=add(monthCard,'div','','habit-message');blue.disabled=red.disabled=target>dateKey(new Date());function setColor(c){trackerWrite('/api/habits/mark',{date:target,color:c},msg,renderQuiet)};blue.onclick=function(){setColor('blue')};red.onclick=function(){setColor('red')};hij.onclick=function(){trackerWrite('/api/habits/calendar-option',{hijri:!habitState.hijri},msg,renderQuiet)};
- var key=monthKey(calendarMonth),view=monthViews[key],d=view?view.data:{state:'loading'},items=d.agenda||[],today=dateKey(new Date()),weeks=weekCount(calendarMonth);var mg=add(monthCard,'div',undefined,'month-grid');mg.style.setProperty('--weeks',weeks);['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].forEach(function(w){add(mg,'div',w,'day-head')});var offset=calendarMonth.getDay();for(var i=0;i<weeks*7;i++){var day=i-offset+1;if(day<1||day>monthDays(calendarMonth)){add(mg,'div',undefined,'day blank');continue}var date=new Date(calendarMonth.getFullYear(),calendarMonth.getMonth(),day),iso=dateKey(date),color=dayStatus(iso),implicit=iso<today&&!color;var c=add(mg,'button',undefined,'day'+(iso===today?' today':'')+(iso===selectedDay?' selected':'')+(color?' habit-'+color:implicit?' habit-untracked':''));c.setAttribute('aria-label',iso+(color?' '+color:implicit?' untracked':''));c.setAttribute('data-date',iso);add(c,'div',String(day),'day-num');if(habitState.hijri)add(c,'small',hijriText(date,false),'hijri-day');var es=dayEvents(items,iso);if(es.length){var dots=add(c,'div',undefined,'dots');for(var j=0;j<Math.min(es.length,3);j++)add(dots,'span',undefined,'dot')};c.onclick=(function(k){return function(){selectedDay=selectedDay===k?'':k;render()}})(iso)}
- var footer=add(monthCard,'div','Blue = target met · Red = missed · Dim blue = untracked','calendar-legend');if(habitState.hijri)add(footer,'div','Hijri civil dates · local moon sighting may differ.');
- var agenda=card(wrap,null,'agenda-card');var ah=add(agenda,'div',undefined,'agenda-head');add(ah,'h2',selectedDay?parseDay(selectedDay).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}):'Agenda');if(selectedDay){var reset=add(ah,'button','All days','btn small');reset.onclick=function(){selectedDay='';render()}};if(habitState.hijri&&selectedDay)add(agenda,'div',hijriText(parseDay(selectedDay),true),'note');if(statusMessage(agenda,d)){var scroll=add(agenda,'div',undefined,'agenda-scroll');var keys=selectedDay?[selectedDay]:[];if(!selectedDay){for(var a=1;a<=monthDays(calendarMonth);a++)keys.push(dateKey(new Date(calendarMonth.getFullYear(),calendarMonth.getMonth(),a)))}var count=0;keys.forEach(function(k){var es=dayEvents(items,k);if(!es.length)return;count+=es.length;var group=add(scroll,'section',undefined,'agenda-group');group.setAttribute('data-date',k);add(group,'div',parseDay(k).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}),'agenda-date');es.forEach(function(e){var row=add(group,'div',undefined,'agenda-event');add(row,'div',e.name,'agenda-name');var start=new Date(e.start),end=e.end?new Date(e.end):null;var time=e.all_day?'All day':(e.day<k?'00:00':localTime(start))+(end?' – '+(dateKey(end)>k?'24:00':localTime(end)):'');add(row,'small',time,'muted')})});if(!count)add(scroll,'p',selectedDay?'No events on this day.':'No events this month.','empty');}
- monthRequest(false);
+ head.insertBefore(prev,label);head.appendChild(next);head.removeChild(arrows);
+ var today=dateKey(new Date()),key=monthKey(calendarMonth),target=selectedDay||(today.slice(0,7)===key?today:'');
+ if(habitState.hijri){
+   var start=hijriText(calendarMonth,true).replace(/^\d+ /,''),end=hijriText(shift(calendarMonth,monthDays(calendarMonth)-1),true).replace(/^\d+ /,'');
+   var range=add(label,'small',start===end?start:start.replace(/ \d+ AH$/,'')+' – '+end,'hijri-range');range.title='Civil Hijri dates may differ from local moon sightings'
+ }
+ var controls=add(monthCard,'div',undefined,'calendar-tools');
+ var hij=button(controls,'Hijri','btn small hijri-toggle',function(){
+   trackerWrite('/api/habits/calendar-option',{hijri:!habitState.hijri},controls.querySelector('.habit-message'),renderQuiet)
+ });hij.setAttribute('aria-pressed',String(!!habitState.hijri));
+ add(controls,'span',!target?'Pick a day':target===today?'Today':shortDate(target),'calendar-target');
+ markControls(controls,target);
+ var view=monthViews[key],d=view?view.data:{state:'loading'},items=(d.agenda||[]).slice(),weeks=weekCount(calendarMonth);
+ ((data.trello||{}).lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){
+   if(c.due&&!c.done&&!isNaN(Date.parse(c.due))){
+     items.push({name:c.name,day:dateKey(new Date(c.due)),start:c.due,task:true})
+   }
+ })});
+ items.sort(function(a,b){return (b.all_day?1:0)-(a.all_day?1:0)||Date.parse(a.start)-Date.parse(b.start)});
+ var mg=add(monthCard,'div',undefined,'month-grid');mg.style.setProperty('--weeks',weeks);
+ ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].forEach(function(w){add(mg,'div',w,'day-head')});
+ var offset=calendarMonth.getDay(),byDate={};
+ for(var i=0;i<weeks*7;i++){
+   var day=i-offset+1;
+   if(day<1||day>monthDays(calendarMonth)){add(mg,'div',undefined,'day blank');continue}
+   var date=shift(calendarMonth,day-1),iso=dateKey(date),color=dayStatus(iso);
+   var c=add(mg,'button',undefined,'day'+(iso===today?' today':'')+(iso===selectedDay?' selected':'')+(color?' habit-'+color:iso<today?' habit-untracked':''));
+   c.setAttribute('aria-label',iso+' '+(color||'unmarked')+(habitState.hijri?' '+hijriText(date,true):''));c.dataset.date=iso;
+   add(c,'div',String(day),'day-num');
+   if(habitState.hijri){
+     var hd=hijriText(date,false),parts=hd.split(' ');
+     c.classList.add('with-hijri');add(c,'small',parts[0],'hijri-day'+(parts[0]==='1'?' month-start':'')).title=hd
+   }
+   var es=dayEvents(items,iso);byDate[iso]=es;
+   if(es.length){var dots=add(c,'div',undefined,'dots');for(var j=0;j<Math.min(es.length,3);j++)add(dots,'span',undefined,'dot')}
+   c.onclick=function(){var k=this.dataset.date;selectedDay=selectedDay===k?'':k;render()}
+ }
+ var agenda=card(wrap,null,'agenda-card'),ah=add(agenda,'div',undefined,'agenda-head');
+ add(ah,'h2',selectedDay?parseDay(selectedDay).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}):'Agenda');
+ if(selectedDay)button(ah,'All days','btn small',function(){selectedDay='';render()});
+ else if(key!==today.slice(0,7))button(ah,'Today','btn small',function(){calendarMonth=parseDay(today.slice(0,7)+'-01');selectedDay=today;render()});
+ if(habitState.hijri&&selectedDay)add(agenda,'div',hijriText(parseDay(selectedDay),true),'note');
+ var available=statusMessage(agenda,d);
+ var scroll=add(agenda,'div',undefined,'agenda-scroll'),count=0;
+ (selectedDay?[selectedDay]:Object.keys(byDate)).forEach(function(k){
+   var es=byDate[k]||[];if(!es.length)return;count+=es.length;
+   var group=add(scroll,'section',undefined,'agenda-group');group.dataset.date=k;
+   var datebutton=button(group,parseDay(k).toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'short'}),'agenda-date',function(){selectedDay=selectedDay?'':k;render()});
+   add(datebutton,'small',k===today?'Today':String(es.length));
+   es.forEach(function(e){
+     var row=add(group,'div',undefined,'agenda-event'),start=new Date(e.start),end=e.end?new Date(e.end):null;
+     var time=e.all_day?'All day':(e.day<k?'00:00':localTime(start));
+     var label=add(row,'div',time,'agenda-time');
+     if(e.task)add(label,'small','Trello');else if(!e.all_day&&end)add(label,'small',dateKey(end)>k?'24:00':localTime(end));
+     add(row,'div',e.name,'agenda-name')
+   })
+ });
+ if(!count&&available)add(scroll,'p',selectedDay?'No events on this day.':'No events this month.','empty');
+ monthRequest(false)
 }
 
-function monthStats(d){var blue=0,red=0,assumed=0;for(var i=1;i<=monthDays(d);i++){var key=dateKey(new Date(d.getFullYear(),d.getMonth(),i)),v=dayStatus(key);if(v==='blue'){blue++;if(!(habitState.marks||{})[key])assumed++}else if(v==='red')red++}return {blue:blue,red:red,total:blue+red,assumed:assumed,rate:blue+red?100*blue/(blue+red):null}}
-function pct(v){return v===null?'—':v.toFixed(1)+'%'}
-function renderTracker(){trackerDirty=false;var g=add(content,'div',undefined,'tracker-grid');var now=new Date(),current=new Date(now.getFullYear(),now.getMonth(),1),last=new Date(now.getFullYear(),now.getMonth()-1,1),a=monthStats(current),b=monthStats(last);var summary=card(g,'Habit tracker','tracker-summary');var metrics=add(summary,'div',undefined,'tracker-metrics');[[current.toLocaleDateString('en-GB',{month:'short',year:'numeric'}),a],[last.toLocaleDateString('en-GB',{month:'short',year:'numeric'}),b]].forEach(function(v){var m=add(metrics,'div',undefined,'tracker-metric');add(m,'div',v[0],'muted');add(m,'div',pct(v[1].rate),'big-value');add(m,'div',v[1].blue+' met · '+v[1].red+' missed','note');add(m,'div',v[1].total+' counted'+(v[1].assumed?' · '+v[1].assumed+' default blue':''),'note')});var delta=a.rate===null||b.rate===null?null:a.rate-b.rate;add(summary,'div',delta===null?'Import last month to compare.':(delta>0?'+':'')+delta.toFixed(1)+' percentage points vs last month',delta===null?'note':delta>=0?'success tracker-delta':'error tracker-delta');add(summary,'p','Current month to date vs recorded days last month. Past days from your tracking start default to blue; today counts only after you mark it.','note');var trend=card(g,'Six-month progress','tracker-trend');for(var i=5;i>=0;i--){var d=new Date(current.getFullYear(),current.getMonth()-i,1),st=monthStats(d),row=add(trend,'div',undefined,'trend-row');add(row,'div',d.toLocaleDateString('en-GB',{month:'short',year:'2-digit'}));var tr=add(row,'div',undefined,'trend-track');if(st.rate!==null){var fill=add(tr,'span',undefined,'trend-fill');fill.style.width=st.rate+'%'}add(row,'div',pct(st.rate),'trend-pct');}var patterns=card(g,'Missed-day patterns','tracker-pattern');var counts=[0,0,0,0,0,0,0],misses=[0,0,0,0,0,0,0],cut=new Date(now.getFullYear(),now.getMonth(),now.getDate()-89),marks=habitState.marks||{};Object.keys(marks).forEach(function(k){var d=parseDay(k);if(d>=cut&&k<=dateKey(now)){counts[d.getDay()]++;if(marks[k]==='red')misses[d.getDay()]++}});var names=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],risk=[];names.forEach(function(n,i){var r=add(patterns,'div',undefined,'pattern-row');add(r,'span',n);add(r,'span',counts[i]?misses[i]+'/'+counts[i]+' missed · '+Math.round(misses[i]/counts[i]*100)+'%':'No recorded days','muted');if(counts[i]>=3&&misses[i]>=2)risk.push({name:n,rate:misses[i]/counts[i],n:counts[i]})});risk.sort(function(x,y){return y.rate-x.rate});add(patterns,'p',risk.length?'Watch '+risk[0].name+': highest observed missed rate among weekdays with ≥3 records and ≥2 misses.':'Not enough repeated misses to identify a reliable weekday pattern.','note');add(patterns,'p','Last 90 days, explicit or imported records only. Observations, not predictions.','note');var imp=card(g,'Import previous month','tracker-import');add(imp,'p','Enter a month and all missed day numbers. Every other elapsed date in that month will be recorded blue. This replaces existing marks for that month.','note');var m=field(imp,'Month (YYYY-MM)','text','importMonth',monthKey(last));m.value=monthKey(last);var missed=field(imp,'Missed day numbers','textarea','importMissed','Example: 3, 8, 21 (blank = none)');var check=add(imp,'label',undefined,'import-confirm');var cb=add(check,'input');cb.type='checkbox';m.oninput=missed.oninput=cb.onchange=function(){trackerDirty=true};add(check,'span','Replace records for this month');var msg=add(imp,'div','','note');var btn=add(imp,'button','Import month','btn wide primary');btn.onclick=function(){if(!cb.checked){msg.textContent='Confirm replacement first.';return}var raw=missed.value.trim();if(raw&&!/^\d+(?:[\s,]+\d+)*$/.test(raw)){msg.textContent='Use day numbers separated by commas or spaces.';return}var days=raw?raw.split(/[\s,]+/).map(Number):[];trackerWrite('/api/habits/import',{month:m.value.trim(),missed:days},msg,function(){render();var n=content.querySelector('.tracker-import');if(n)add(n,'p','Month imported successfully.','success')})};}
-
-function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div',undefined,'ring-graphic');svg.innerHTML='<svg class="progress-svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="21" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';add(unit,'div',i?'Month':'Day','ring-name');var leftText=add(unit,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=add(right,'div',undefined,'list-item');var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,null,'home-weather');renderWeather(w);updateProgress();}
+var focusDay='',historySpan=28;
+function shift(d,n){return new Date(d.getFullYear(),d.getMonth(),d.getDate()+n)}
+function shortDate(key){return parseDay(key).toLocaleDateString('en-GB',{day:'numeric',month:'short'})}
+function score(keys){
+ var b=0,r=0;
+ keys.forEach(function(k){if(dayStatus(k)==='blue')b++;else if(dayStatus(k)==='red')r++});
+ return {blue:b,red:r,missing:keys.length-b-r,rate:b+r?Math.round(100*b/(b+r)):null}
+}
+function runStats(today){
+ var keys=Object.keys(habitState.marks||{}).filter(function(k){return k<=today&&dayStatus(k)==='blue'}).sort();
+ var prev='',best=0,run=0;
+ keys.forEach(function(k){run=prev===dateKey(shift(parseDay(k),-1))?run+1:1;prev=k;best=Math.max(best,run)});
+ var end=dayStatus(today)?today:dateKey(shift(parseDay(today),-1));
+ return [prev===end?run:0,best]
+}
+function markControls(host,key,full){
+ var group=add(host,'div',undefined,'mark-group'),status=dayStatus(key);
+ var msg=add(host,'span','','habit-message');msg.setAttribute('role','status');
+ [['blue','Avoided','✓'],['red','Did it','×'],['clear','Clear','↶']].forEach(function(v){
+   var clear=v[0]==='clear',active=status===v[0];
+   var b=button(group,clear?'Clear':v[2]+' '+v[1],'mark-'+v[0]+(active?' checked':''),function(){
+     trackerWrite('/api/habits/mark',{date:key,color:v[0]},msg,renderQuiet)
+   });
+   if(!clear)b.setAttribute('aria-pressed',String(active));
+   b.disabled=!key||key>dateKey(new Date())||clear&&!status;
+   b.title=clear?'Remove this mark':v[1]
+ })
+}
+function renderTracker(){
+ var now=new Date(),today=dateKey(now),runs=runStats(today),days=[];
+ for(var n=historySpan-1;n>=0;n--)days.push(dateKey(shift(now,-n)));
+ if(days.indexOf(focusDay)<0)focusDay='';
+ var key=focusDay||today,st=score(days),wrap=add(content,'div',undefined,'journal');
+ var toolbar=card(wrap,null,'checkin');
+ var selected=add(toolbar,'div',undefined,'selected-date');
+ add(selected,'strong',key===today?'Today':shortDate(key));
+ add(selected,'small',dayStatus(key)==='blue'?'Avoided':dayStatus(key)==='red'?'Did it':Object.keys(habitState.marks||{}).length?'Unmarked':'Log your first day');
+ if(key!==today)button(toolbar,'Today','return-now',function(){focusDay='';renderQuiet()});
+ markControls(toolbar,key,true);
+ var top=card(wrap,null,'run-card');
+ var streak=add(top,'div',undefined,'run-pair');
+ [['Current streak',runs[0]],['Best streak',runs[1]]].forEach(function(v){
+   var box=add(streak,'div');add(box,'small',v[0]);var a=add(box,'strong',v[1]+'');add(a,'span',v[1]===1?' day':' days')
+ });
+ var result=add(top,'div',undefined,'period-results'),ring=add(result,'div',undefined,'score-ring');
+ var total=st.blue+st.red,portion=total?100*st.blue/total:0;
+ if(total)ring.style.background='conic-gradient(#96c6ff '+portion+'%,#d48f9a 0)';
+ add(ring,'strong',total?st.rate+'%':'—');
+ var breakdown=add(result,'div',undefined,'breakdown');
+ add(breakdown,'b','Last '+historySpan+' days');
+ [['Avoided',st.blue,'blue'],['Did it',st.red,'red'],['Unmarked',st.missing,'neutral']].forEach(function(v){
+   var line=add(breakdown,'div',undefined,v[2]);add(line,'i');add(line,'span',v[0]);add(line,'b',String(v[1]))
+ });
+ var history=card(wrap,null,'history');
+ var hh=add(history,'div',undefined,'history-head');add(hh,'h2','Daily log');
+ segments(hh,[[14,'14 days'],[28,'28 days']],historySpan,function(n){historySpan=n;renderQuiet()},'Log length');
+ var cells=add(history,'div',undefined,'history-cells');
+ days.slice(0,7).forEach(function(k){add(cells,'small',parseDay(k).toLocaleDateString('en-GB',{weekday:'short'}))});
+ days.forEach(function(k){
+   var status=dayStatus(k),b=button(cells,parseDay(k).getDate(),'log-day '+status+(k===key?' picked-day':''),function(){focusDay=k===today?'':k;renderQuiet()});
+   b.setAttribute('aria-label',k+' '+(status||'unmarked'));b.title=shortDate(k);b.setAttribute('aria-pressed',String(k===key))
+ });
+ var trend=card(wrap,'Monthly progress','journal-trend');
+ var bars=add(trend,'div',undefined,'month-bars');
+ for(var i=5;i>=0;i--){
+   var d=new Date(now.getFullYear(),now.getMonth()-i,1),list=[];
+   for(var j=0;j<monthDays(d)&&dateKey(shift(d,j))<=today;j++)list.push(dateKey(shift(d,j)));
+   var t=score(list),row=add(bars,'div',undefined,'journal-row');
+   add(row,'span',d.toLocaleDateString('en-GB',{month:'short'}));
+   var track=add(row,'div',undefined,'split-bar');
+   ['blue','red'].forEach(function(color){var fill=add(track,'div',undefined,color);fill.style.width=100*t[color]/list.length+'%'});
+   add(row,'b',t.rate===null?'—':t.rate+'%');row.title=t.blue+' avoided · '+t.red+' did it · '+t.missing+' unmarked'
+ }
+ var pattern=card(wrap,null,'week-card'),wh=add(pattern,'div',undefined,'history-head');
+ add(wh,'h2','By weekday');add(wh,'small','Last 90 days');
+ var columns=add(pattern,'div',undefined,'week-bars'),week=[[],[],[],[],[],[],[]];
+ for(var a=0;a<90;a++){var date=shift(now,-a);week[date.getDay()].push(dateKey(date))}
+ week.forEach(function(keys,index){
+   var stat=score(keys),col=add(columns,'div'),count=stat.blue+stat.red;
+   add(col,'b',count?stat.blue+'/'+count:'—');
+   var bar=add(col,'div',undefined,'weekday-bar');
+   ['red','blue'].forEach(function(c){var fill=add(bar,'div',undefined,c);fill.style.height=(count?100*stat[c]/count:0)+'%'});
+   add(col,'small',['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][index])
+ });
+ add(pattern,'div','Avoided / recorded days','record-note')
+}
+function renderCSV(box){
+ var info=add(box,'div',undefined,'csv-info');
+ var actions=add(box,'div',undefined,'csv-actions');
+ var file=add(box,'input');file.type='file';file.accept='.csv,text/csv,text/plain';file.hidden=true;
+ var preview=add(box,'div',undefined,'csv-review'),msg=add(box,'p','','note');
+ msg.setAttribute('role','status');
+ var picked=null,busy=false;
+ function request(action,extras,done){
+   if(busy)return;busy=true;
+   var payload={action:action,token:settingsToken};
+   if(picked!==null&&(action==='preview'||action==='apply'))payload.text=picked;
+   Object.keys(extras).forEach(function(k){payload[k]=extras[k]});
+   saveJson('/api/tracker/csv',payload,function(r){
+     busy=false;if(!document.body.contains(box))return;
+     if(!r.ok){msg.textContent=r.error||'Could not read CSV.';msg.className='error';return}
+     if(r.habits)habitState=r.habits;
+     done(r)
+   })
+ }
+ function scan(){request('status',{},function(r){
+   info.textContent=r.name?'Downloads · '+r.name:'Place tracker.csv in Downloads or choose a file.';
+   undo.hidden=!r.undo
+ })}
+ function review(text){
+   if(busy)return;
+   picked=text;clear(preview);msg.textContent='Checking dates…';msg.className='note';
+   request('preview',{},function(r){
+     msg.textContent='';add(preview,'b',r.name+' · '+r.first+' — '+r.last);
+     add(preview,'p',r.blue+' avoided · '+r.red+' did it · '+r.new+' new · '+r.conflicts+(r.conflicts===1?' conflict':' conflicts'));
+     var check=null;
+     if(r.conflicts){
+       var label=add(preview,'label');check=add(label,'input');check.type='checkbox';
+       add(label,'span','Replace '+r.conflicts+(r.conflicts===1?' existing mark (':' existing marks (')+r.examples.join(', ')+(r.conflicts>4?'…':'')+')')
+     }
+     var confirm=button(preview,'Import new dates','btn primary',function(){
+       request('apply',{stamp:r.stamp,replace:!!(check&&check.checked)},function(){
+         clear(preview);msg.textContent='Tracker updated.';msg.className='success';scan()
+       })
+     });
+     confirm.disabled=!r.new;
+     if(check)check.onchange=function(){confirm.disabled=!r.new&&!check.checked;confirm.textContent=check.checked?'Import and replace':'Import new dates'};
+     if(!r.new&&!r.conflicts)msg.textContent='All records already match.'
+   })
+ }
+ button(actions,'Preview latest CSV','btn primary',function(){review(null)});
+ button(actions,'Choose file','btn',function(){file.value='';file.click()});
+ var undo=button(actions,'Undo last import','btn',function(){
+   if(undo.textContent!=='Confirm undo'){undo.textContent='Confirm undo';return}
+   request('undo',{},function(){clear(preview);msg.textContent='Previous marks restored.';msg.className='success';undo.textContent='Undo last import';scan()})
+ });undo.hidden=true;
+ file.onchange=function(){
+   var f=file.files[0];if(!f)return;
+   clear(preview);if(f.size>262144){msg.textContent='Choose a file under 256 KB.';return}
+   var reader=new FileReader();reader.onload=function(){review(reader.result)};reader.onerror=function(){msg.textContent='Could not open this file.'};reader.readAsText(f)
+ };
+ add(box,'p','UTF-8 CSV · Use the header date,status. Enter dates as YYYY-MM-DD and mark each day blue (avoided) or red (did it). Other dates stay untouched.','note');
+ scan()
+}
+function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div',undefined,'ring-graphic');svg.innerHTML='<svg class="progress-svg" viewBox="6 6 108 108"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="21" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';var words=add(unit,'div',undefined,'ring-words');add(words,'div',i?'Month':'Day','ring-name');var leftText=add(words,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=add(right,'div',undefined,'list-item');var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,null,'home-weather');renderWeather(w);updateProgress();}
 function dateKey(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)}
 function localTime(d){return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)}
 function upcoming(items){var now=Date.now();return items.filter(function(e){if(e.all_day)return e.day>=dateKey(new Date());if(!e.start)return true;var finish=new Date(e.end||e.start).getTime();return isNaN(finish)||finish>=now})}
@@ -1386,7 +2034,7 @@ function renderSettings(){
  var lock=button(head,'Lock settings','btn small',function(){lockSettings(true)});
  var grid=add(wrap,'div',undefined,'controls-grid');
  var menu=add(grid,'div',undefined,'setting-menu'),box=card(grid,null,'setting-pane');
- var panels=['Display','Weather','Connections','PIN','Updates'];
+ var panels=['Display','Weather','Connections','PIN','Updates','Tracker'];
  panels.forEach(function(t,i){
    var b=button(menu,undefined,section===t?'current':'',function(){
      if(section===t)return;
@@ -1411,10 +2059,11 @@ function renderSettings(){
  option(weather,'Wind speed','wind',[['km/h','km/h'],['m/s','m/s'],['mph','mph']]);
  option(weather,'Default radius','radius',scales);
  option(weather,'Default layer','layer',layers);
- option(weather,'Hourly strip on Home','hours',toggle);
+ 
  var integrations=pane('Connections','Only fill in the values you want to change. Saved credentials stay hidden.');
  var pinCard=pane('PIN','Settings lock when you leave this screen or after five minutes.');
  var updatesPane=pane('Updates','Manage local dashboard releases.');renderUpdatePane(updatesPane);
+ renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
   var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
   field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
@@ -1520,7 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({'ok':False,'error':'Forbidden'},403); return
         try: length = int(self.headers.get('Content-Length', '0') or '0')
         except ValueError: length = 0
-        if not 0 < length <= 16384:
+        if not 0 < length <= (CSV_LIMIT*2 if self.path=='/api/tracker/csv' else 16384):
             self._send_json({'ok':False,'error':'Invalid request'},400); return
         raw = self.rfile.read(length)
         try:
@@ -1537,11 +2186,11 @@ class Handler(BaseHTTPRequestHandler):
             for t in list(sessions):
                 if not valid_session(t): sessions.pop(t, None)
             token = str(payload.get('token',''))
-            if self.path in ('/api/habits/mark','/api/habits/import'):
+            if self.path == '/api/habits/mark':
                 try:
-                    response = habit_change(payload, self.path.endswith('/import'))
+                    response = habit_change(payload)
                 except (ValueError, TypeError, OverflowError):
-                    status=400; response={'ok':False,'error':'Invalid date or missed-day list. Use elapsed dates only.'}
+                    status=400; response={'ok':False,'error':'Choose today or an earlier date.'}
                 except OSError:
                     status=500; response={'ok':False,'error':'Could not save habit data.'}
             elif self.path == '/api/habits/calendar-option':
@@ -1572,6 +2221,15 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/api/settings/lock':
                 sessions.pop(token,None); response={'ok':True}
             elif not valid_session(token): status=403
+            elif self.path == '/api/tracker/csv':
+                try:
+                    response=csv_action(payload)
+                except (csv.Error,UnicodeError):
+                    status=400; response={'ok':False,'error':'Use a UTF-8 CSV with two columns.'}
+                except ValueError as e:
+                    status=400; response={'ok':False,'error':str(e)}
+                except OSError:
+                    status=500; response={'ok':False,'error':'Could not access the file. Check storage access.'}
             elif self.path == '/api/update/install':
                 try:
                     response = begin_dashboard_update(str(payload.get('id','')))
