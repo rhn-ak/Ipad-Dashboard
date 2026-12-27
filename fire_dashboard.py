@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v9. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v10. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -26,7 +26,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError
 
 ROOT = Path.home() / '.fire_dashboard'
 ROOT.mkdir(mode=0o700, exist_ok=True)
@@ -36,7 +37,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = 9
+DASHBOARD_VERSION = 10
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = Path('/sdcard/Download')
 ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
@@ -756,6 +757,287 @@ def valid_session(token):
     return sessions.get(token, 0) > time.monotonic()
 
 
+# Microsoft To Do uses delegated public-client device authorization. No secret or
+# password is required. Refresh tokens are only stored in the private Termux home.
+MS_FILE = ROOT / 'todo_account.json'
+MS_SCOPE = 'offline_access https://graph.microsoft.com/Tasks.ReadWrite'
+MS_GRAPH = 'https://graph.microsoft.com/v1.0/me/todo/lists'
+ms_lock = threading.Lock()
+ms_account = read_json(MS_FILE)
+ms_flow = {}
+ms_choices = []
+ms_bearer = {}
+ms_view = {'state':'loading' if ms_account.get('refresh') else 'unconfigured'}
+ms_last = -1e9
+
+
+class TodoError(Exception):
+    pass
+
+
+class MSNoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        return None
+
+
+def ms_http(url, fields=None, bearer=None, body=None):
+    headers = {'Accept':'application/json','User-Agent':'FireDashboard/10'}
+    data = None
+    if fields is not None:
+        data = urlencode(fields).encode()
+    if bearer:
+        headers['Authorization'] = 'Bearer '+bearer
+    if body is not None:
+        headers['Content-Type'] = 'application/json'
+        data = json.dumps(body).encode()
+    req = Request(url, data=data, headers=headers)
+    try:
+        with build_opener(MSNoRedirect()).open(req,timeout=10) as res:
+            return json.loads(res.read(4_000_000))
+    except HTTPError as exc:
+        if fields is not None:
+            try:
+                err = json.loads(exc.read(32768))
+                return {'error':err.get('error','unknown')}
+            except (ValueError,AttributeError):
+                pass
+        if exc.code==401:
+            ms_bearer.clear()
+            raise TodoError('Microsoft session expired. Refresh or reconnect in Settings.')
+        if exc.code==403:
+            raise TodoError('Microsoft denied access. Check delegated Tasks.ReadWrite permission.')
+        if exc.code==404:
+            raise TodoError('List unavailable. Pick a list in Connections.')
+        if exc.code==429:
+            raise TodoError('Microsoft is busy. Try again in a few minutes.')
+        raise TodoError('Microsoft rejected the request. Check your list and permissions.')
+
+
+def ms_identity(tenant, endpoint, fields):
+    if tenant not in ('common','consumers','organizations') and not ms_guid(tenant):
+        raise TodoError('Use a directory ID or leave it blank.')
+    return ms_http('https://login.microsoftonline.com/'+tenant+'/oauth2/v2.0/'+endpoint,fields=fields)
+
+
+def ms_guid(text):
+    return isinstance(text,str) and re.fullmatch(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}',text)
+
+
+def ms_commit(record):
+    save_json(MS_FILE,record)
+    ms_account.clear()
+    ms_account.update(record)
+
+
+def ms_token(auth, data):
+    if not data.get('access_token'):
+        if data.get('error') in ('invalid_grant','interaction_required'):
+            raise TodoError('Sign in again through Settings → Connections.')
+        raise TodoError('Sign-in failed. Check public client flows, account type and app permissions.')
+    fresh = dict(auth,refresh=data.get('refresh_token') or auth.get('refresh'))
+    if not fresh['refresh']:
+        raise TodoError('Microsoft did not grant offline access. Reconnect and approve access.')
+    ms_commit(fresh)
+    ms_bearer.update(value=data['access_token'],until=time.monotonic()+int(data.get('expires_in',3600))-90)
+
+
+def ms_access():
+    if not ms_account.get('refresh'):
+        raise TodoError('Connect Microsoft To Do in Settings first.')
+    if time.monotonic()>=ms_bearer.get('until',0):
+        ms_token(ms_account,ms_identity(ms_account['tenant'],'token',{
+            'client_id':ms_account['client'],'scope':MS_SCOPE,'grant_type':'refresh_token',
+            'refresh_token':ms_account['refresh']}))
+    return ms_bearer['value']
+
+
+def ms_pages(url):
+    for _ in range(60):
+        if not url:
+            return
+        # Only follow Graph pagination, never send a token to another host.
+        if not isinstance(url,str) or not url.startswith('https://graph.microsoft.com/'):
+            raise TodoError('Unexpected Microsoft page address.')
+        page = ms_http(url,bearer=ms_access())
+        yield from page['value']
+        url = page.get('@odata.nextLink')
+    if url:
+        raise TodoError('Choose a smaller list for this dashboard.')
+
+
+def ms_lists():
+    options = [{'id':row['id'],'name':row.get('displayName','Tasks'),
+                'default':row.get('wellknownListName')=='defaultList'}
+               for row in ms_pages(MS_GRAPH) if row.get('id')]
+    if not options:
+        raise TodoError('No lists found. Open Microsoft To Do and create a list.')
+    ms_choices[:] = options
+    if not ms_account.get('list'):
+        ms_select(next((v for v in options if v['default']),options[0]))
+
+
+def ms_select(choice):
+    global ms_view,ms_last
+    ms_commit(dict(ms_account,list=choice['id'],name=choice['name']))
+    ms_view={'state':'loading','name':choice['name'],'tasks':[]}
+    ms_last=-1e9
+
+
+def ms_url():
+    return MS_GRAPH+'/'+quote(ms_account['list'],safe='')+'/tasks'
+
+
+def ms_item(row):
+    due=row.get('dueDateTime') or {}
+    raw=due.get('dateTime') or ''
+    if not raw or row.get('status')=='completed':
+        return None
+    try:
+        value=dt.datetime.fromisoformat(raw.replace('Z','+00:00'))
+        if value.tzinfo is None and due.get('timeZone') in ('UTC','Etc/UTC'):
+            value=value.replace(tzinfo=dt.timezone.utc)
+        if value.tzinfo:
+            value=value.astimezone()
+        return {'id':row['id'],'title':row.get('title') or 'Task','date':value.date().isoformat()}
+    except ValueError:
+        return None
+
+
+def ms_sync(force=False):
+    global ms_view,ms_last
+    if not ms_account.get('refresh') or not ms_lock.acquire(blocking=False):
+        return
+    try:
+        if not ms_account.get('refresh') or (not force and time.monotonic()-ms_last<180):
+            return
+        ms_last=time.monotonic()
+        if not ms_account.get('list'):
+            ms_lists()
+        params=urlencode({'$select':'id,title,status,dueDateTime','$top':100})
+        seen={}
+        for task in ms_pages(ms_url()+'?'+params):
+            item=ms_item(task)
+            if item: seen[item['id']]=item
+        ms_view={'state':'ok','name':ms_account['name'],'tasks':list(seen.values()),
+                 'updated':dt.datetime.now().strftime('%H:%M')}
+        ms_last=time.monotonic()
+    except Exception as error:
+        message=str(error) if isinstance(error,TodoError) else 'Microsoft To Do could not refresh.'
+        ms_view=dict(ms_view,state='stale' if ms_view.get('updated') else 'error',message=message)
+    finally:
+        ms_lock.release()
+
+
+def ms_info():
+    return {'ok':True,'connected':bool(ms_account.get('refresh')),'client':ms_account.get('client',''),
+            'tenant':ms_account.get('tenant','common'),'selected':ms_account.get('list',''),
+            'name':ms_account.get('name',''),'lists':list(ms_choices)}
+
+
+def ms_command(payload, session):
+    global ms_view, ms_last
+    action=payload.get('action')
+    if action=='status':
+        return ms_info()
+    if action=='disconnect':
+        if MS_FILE.exists():
+            MS_FILE.unlink()
+        ms_account.clear()
+        ms_bearer.clear()
+        ms_flow.clear()
+        ms_choices.clear()
+        ms_view={'state':'unconfigured'}
+        ms_last=-1e9
+        return ms_info()
+    if action=='start':
+        client=str(payload.get('client','')).strip()
+        tenant=str(payload.get('tenant','')).strip().lower() or 'common'
+        if not ms_guid(client):
+            raise TodoError('Enter the Application (client) ID from your Microsoft app registration.')
+        code=ms_identity(tenant,'devicecode',{'client_id':client,'scope':MS_SCOPE})
+        if not code.get('user_code') or not code.get('device_code'):
+            raise TodoError('Check your application ID, account type and public client setting.')
+        interval=max(5,int(code.get('interval',5)))
+        ms_flow.clear()
+        ms_flow.update(session=session,auth={'client':client,'tenant':tenant},code=code['device_code'],
+                       interval=interval,next=time.monotonic()+interval,until=time.monotonic()+int(code['expires_in']))
+        return {'ok':True,'code':code['user_code'],'delay':interval}
+    if action=='cancel':
+        if session==ms_flow.get('session'):
+            ms_flow.clear()
+        return ms_info()
+    if action=='poll':
+        now=time.monotonic()
+        if ms_flow.get('session')!=session or now>=ms_flow.get('until',0):
+            raise TodoError('Code expired. Start sign-in again.')
+        if now < ms_flow['next']:
+            return {'ok':True,'delay':ms_flow['interval']}
+        auth=ms_flow['auth']
+        result=ms_identity(auth['tenant'],'token',{'client_id':auth['client'],'device_code':ms_flow['code'],
+            'grant_type':'urn:ietf:params:oauth:grant-type:device_code'})
+        if result.get('error') in ('authorization_pending','slow_down'):
+            if result['error']=='slow_down':
+                ms_flow['interval']+=5
+            ms_flow['next']=time.monotonic()+ms_flow['interval']
+            return {'ok':True,'delay':ms_flow['interval']}
+        ms_flow.clear()
+        if not valid_session(session):
+            raise TodoError('Unlock Settings and sign in again.')
+        ms_token(auth,result)
+        ms_choices.clear()
+        ms_view={'state':'loading'}
+        ms_last=-1e9
+        ms_lists()
+        return ms_info()
+    if action=='lists':
+        ms_lists()
+        return ms_info()
+    if action=='select':
+        choice=next((x for x in ms_choices if x['id']==payload.get('list')),None)
+        if not choice:
+            raise TodoError('Refresh the available lists.')
+        ms_select(choice)
+        return ms_info()
+    if action=='add':
+        title=payload.get('title')
+        if not isinstance(title,str) or not 0<len(title.strip())<=255:
+            raise TodoError('Enter a task of up to 255 characters.')
+        if not ms_account.get('list') or payload.get('name')!=ms_account.get('name'):
+            raise TodoError('Your list changed. Refresh before adding a task.')
+        today=dt.date.today().isoformat()
+        if payload.get('date')!=today:
+            raise TodoError('Check the tablet date and reopen the task form.')
+        body={'title':title.strip(),'dueDateTime':{'dateTime':today+'T12:00:00','timeZone':'UTC'}}
+        # Never retry a creation automatically. A timeout could follow a successful write.
+        item=ms_item(ms_http(ms_url(),bearer=ms_access(),body=body))
+        if not item:
+            raise TodoError('Check Microsoft To Do before retrying. The result could not be verified.')
+        current=[v for v in ms_view.get('tasks',[]) if v['id']!=item['id']]
+        ms_view=dict(ms_view,tasks=[item]+current)
+        return {'ok':True,'todo':ms_view}
+    raise TodoError('Unknown To Do action.')
+
+
+def ms_request(payload):
+    session=str(payload.get('token',''))
+    try:
+        with ms_lock:
+            if payload.get('action')!='add' and not valid_session(session):
+                return {'ok':False,'error':'Unlock Settings first.'},403
+            result=ms_command(payload,session)
+        if payload.get('action') in ('poll','select','lists') and result.get('connected'):
+            threading.Thread(target=ms_sync,daemon=True).start()
+        return result,200
+    except TodoError as err:
+        return {'ok':False,'error':str(err)},400
+    except Exception:
+        msg='Could not contact Microsoft. Check your connection and try again.'
+        if payload.get('action')=='add':
+            msg='Could not confirm creation. Check Microsoft To Do before retrying.'
+        return {'ok':False,'error':msg},502
+
+
+
 def update(name, force=False):
     fn, interval = sources[name]
     with lock:
@@ -1307,6 +1589,43 @@ button:active{filter:brightness(1.22)}
 }
 @media(max-width:540px){.journal .selected-date small{display:none}}
 
+/* Keep both calendar systems centred. Size the pair to the available day cell. */
+.calendar-full .month-card .month-grid .day.with-hijri{
+ align-items:center;justify-content:center;flex-direction:column;gap:2px;
+ padding:1px 0 6px;font-variant-numeric:tabular-nums;line-height:1
+}
+.calendar-full .month-grid .day.with-hijri .day-num{
+ font-size:var(--civil-size,24px);font-weight:700;line-height:1;transform:none
+}
+.calendar-full .month-grid .day.with-hijri .hijri-day{
+ position:static;color:#e4cda0;font-size:var(--lunar-size,17px);
+ line-height:1;font-weight:600;margin:0;border:none
+}
+.calendar-full .month-grid .day.with-hijri .month-start{color:#ffda8a}
+.calendar-full .month-card .month-grid.paired .day.with-hijri{flex-direction:row;gap:5px}
+.calendar-full .month-grid .day.with-hijri .dots{bottom:2px;gap:3px}
+.calendar-full .month-grid .day.with-hijri .dot{width:4px;height:4px}
+.calendar-full .hijri-range{font-size:14px;letter-spacing:.15px}
+.todo-setup{padding:0 0 12px;border-bottom:1px solid var(--line);margin-bottom:14px}
+.todo-setup h3{font-size:17px;margin-bottom:10px}
+.todo-form,.todo-connected,.todo-actions,.task-heading{display:flex;align-items:center;gap:9px;justify-content:space-between}
+.todo-form{align-items:flex-end;margin-bottom:8px}.todo-form>div,.todo-form select{min-width:0;flex:1}
+.todo-form select{font:inherit;background:#12161e;border:1px solid #465161;color:#fff;padding:10px;border-radius:10px;min-height:44px}
+.todo-connected{margin:4px 0 10px}.todo-setup .note,.todo-dialog .note{margin:7px 0;overflow-wrap:anywhere}
+.todo-setup .note:empty,.todo-dialog .note:empty{display:none}
+.todo-code{letter-spacing:4px;font-size:26px;color:var(--blue);font-weight:700;margin:13px 0}
+.todo-help summary{cursor:pointer;padding:8px 0;color:var(--blue);font-size:14px}
+.todo-help li{margin-bottom:8px;line-height:1.45;color:#c0cad7;font-size:14px}
+.todo-setup .error,.todo-dialog .error{margin:8px 0;font-size:14px}
+.task-plus{border:1px solid #55759c;border-radius:10px;padding:0;width:42px;height:37px;flex:none;background:#263d5a;color:#cde5ff;font-size:25px;line-height:1}
+.todo-overlay{position:fixed;inset:0;top:0;left:0;bottom:0;right:0;z-index:200;background:rgba(5,7,11,.8);overflow:auto;display:flex;padding:12px}
+.todo-dialog{width:420px;max-width:100%;margin:auto;padding:20px}
+.todo-dialog label{display:block;margin-top:14px}.todo-dialog input{background:#0e1118}
+.todo-actions{justify-content:flex-end;margin-top:15px}.todo-actions button:disabled{opacity:.65}
+@media(max-width:740px){.todo-form{flex-wrap:wrap}.todo-form>div{min-width:150px}.calendar-full .hijri-range{font-size:12px}}
+.calendar-full .month-card .month-grid .day.with-hijri{gap:3px}
+.calendar-full .month-card .month-grid.paired .day.with-hijri{gap:5px}
+
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><script>
 (function(){
 var tabs=['Home','Calendar','Timeline','Weather','Trello','Tracker','AI'];
@@ -1694,7 +2013,11 @@ function monthKey(d){return dateKey(d).slice(0,7)}
 function parseDay(s){var p=s.split('-');return new Date(+p[0],+p[1]-1,+p[2])}
 function monthDays(d){return new Date(d.getFullYear(),d.getMonth()+1,0).getDate()}
 function weekCount(d){return Math.ceil((d.getDay()+monthDays(d))/7)}
-function dayStatus(key){return (habitState.marks||{})[key]||''}
+function dayStatus(key){
+ var explicit=(habitState.marks||{})[key];
+ if(explicit)return explicit;
+ return key&&habitState.start&&key>=habitState.start&&key<=dateKey(new Date())?'blue':''
+}
 function hijriText(d,full){ // Civil/tabular Islamic calendar, independent of network and WebView Intl support.
  var jd=Math.floor(Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())/86400000)+2440587.5;
  var epoch=1948439.5, year=Math.floor((30*(jd-epoch)+10646)/10631);
@@ -1711,10 +2034,155 @@ function renderMini(mini){var h=add(mini,'div',undefined,'mini-head');var prev=a
    tab='Calendar';content.scrollTop=0;render()
  })
 }
-function renderTasks(panel){var d=data.trello||{state:'loading'};if(!statusMessage(panel,d))return;var today=dateKey(new Date()),items=[];(d.lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){if(c.due&&!c.done){var due=new Date(c.due);if(!isNaN(due.getTime())&&dateKey(due)===today)items.push({name:c.name,list:l.name,due:due})}})});items.sort(function(a,b){return a.due-b.due});if(!items.length)add(panel,'p','No open cards due today.','empty');items.forEach(function(c){var row=add(panel,'div',undefined,'list-item task-row');add(row,'div',c.name,'task-title');add(row,'div',localTime(c.due)+' · '+c.list,'muted')});}
+function todoPost(payload,done){
+ var x=new XMLHttpRequest();x.open('POST','/api/todo');x.timeout=45000;
+ x.setRequestHeader('Content-Type','application/json');
+ function fail(){done({ok:false,error:payload.action==='add'?'Check Microsoft To Do before retrying. The task may have been saved.':'Could not reach the dashboard. Try again.'})}
+ x.onerror=x.ontimeout=fail;
+ x.onload=function(){var result;try{result=JSON.parse(x.responseText)}catch(e){fail();return}done(result)};
+ x.send(JSON.stringify(payload))
+}
+function todoSetup(parent){
+ var box=add(parent,'section',undefined,'todo-setup');
+ add(box,'h3','Microsoft To Do');
+ var body=add(box,'div'),msg=add(box,'div','','note');msg.setAttribute('role','status');
+ var generation=0,timer,session=settingsToken;
+ function active(){return document.body.contains(box)&&settingsUnlocked&&settingsToken===session}
+ function send(action,args,callback){
+   if(!active())return;
+   var rev=++generation;
+   clearTimeout(timer);args.action=action;args.token=session;
+   msg.textContent=action==='poll'?'Waiting for Microsoft…':'Checking…';msg.className='note';
+   todoPost(args,function(r){
+     if(!active()||rev!==generation)return;
+     msg.textContent='';
+     if(!r.ok){
+       msg.className='error';msg.textContent=r.error||'Could not connect.';
+       if(action==='poll'){clear(body);button(body,'Back','btn small',function(){send('status',{},display)})}
+       return
+     }
+     callback(r)
+   })
+ }
+ function display(r){
+   clear(body);
+   if(!r.connected){
+     var form=add(body,'div',undefined,'todo-form');
+     var client=field(form,'Application (client) ID','text','todoClient','Microsoft app ID');
+     var connect=button(form,'Connect','btn primary',function(){
+       if(!client.value.trim()){client.focus();msg.textContent='Enter your app ID. See the setup steps below.';return}
+       send('start',{client:client.value.trim(),tenant:tenant.value.trim()},showCode)
+     });
+     var help=add(body,'details',undefined,'todo-help');
+     add(help,'summary','One-time Microsoft setup');
+     var steps=add(help,'ol');
+     add(steps,'li','On your PC, open entra.microsoft.com → App registrations → New registration. Use a name you recognise, such as Fire Dashboard.');
+     add(steps,'li','Choose accounts in any organizational directory and personal Microsoft accounts. Leave Redirect URI blank and register.');
+     add(steps,'li','Under Authentication, turn on Allow public client flows and save.');
+     add(steps,'li','Under API permissions, add Microsoft Graph → Delegated permissions → Tasks.ReadWrite. You may need approval from your organisation.');
+     add(steps,'li','Copy the Application (client) ID from Overview. Enter it above and tap Connect. No client secret is needed.');
+     var tenant=field(help,'Optional directory ID for single-tenant apps','text','todoTenant','Blank for common, or consumers for personal only');
+     add(help,'p','This dashboard requests task access and offline access. A refresh token stays in the private Termux folder. Anyone who can use Home can add tasks to your selected list.','note');
+     return
+   }
+   var line=add(body,'div',undefined,'todo-connected');add(line,'span','Connected','success');
+   button(line,'Disconnect','btn small',function(){
+     var b=this;
+     if(b.textContent==='Disconnect'){b.textContent='Confirm disconnect';return}
+     send('disconnect',{},function(s){delete data.todo;display(s);sync(true)})
+   });
+   var row=add(body,'div',undefined,'todo-form');
+   if(r.lists&&r.lists.length){
+     var sel=add(row,'select');sel.setAttribute('aria-label','Daily Microsoft To Do list');
+     if(!r.lists.some(function(l){return l.id===r.selected})){var empty=add(sel,'option','Choose a list');empty.value='';empty.disabled=true;empty.selected=true}
+     r.lists.forEach(function(l){var o=add(sel,'option',l.name);o.value=l.id;o.selected=l.id===r.selected});
+     sel.onchange=function(){send('select',{list:sel.value},function(s){display(s);sync(true);setTimeout(function(){sync(false)},1800)})}
+   }else add(row,'b',r.name||'Select a list');
+   button(row,'Refresh lists','btn small',function(){send('lists',{},display)});
+   add(body,'p','Open tasks due today appear on Home alongside Trello. Tap + on Home to add a task to this list.','note')
+ }
+ function showCode(r){
+   clear(body);add(body,'p','On your phone or PC, go to microsoft.com/devicelogin and enter this code. Approve only the app you registered.','note');
+   add(body,'div',r.code,'todo-code');
+   button(body,'Cancel','btn small',function(){send('cancel',{},display)});
+   function again(info){
+     if(info.connected){display(info);sync(true);setTimeout(function(){sync(false)},1800);return}
+     timer=setTimeout(function(){send('poll',{},again)},Math.max(5,info.delay||5)*1000)
+   }
+   again(r)
+ }
+ send('status',{},display)
+}
+function taskDialog(list){
+ if(document.getElementById('addTodo'))return;
+ var modal=add(document.body,'div',undefined,'todo-overlay');modal.id='addTodo';
+ var pane=card(modal,'Add a task','todo-dialog');
+ pane.setAttribute('role','dialog');pane.setAttribute('aria-modal','true');pane.setAttribute('aria-label','Add a task');
+ add(pane,'div','Microsoft To Do · '+list+' · Due today','note');
+ var form=add(pane,'form'),entry=field(form,'Task name','text','newTodo','What needs doing?');
+ entry.maxLength=255;entry.required=true;
+ var msg=add(form,'div','','note');msg.setAttribute('role','status');
+ var row=add(form,'div',undefined,'todo-actions');
+ function close(){if(!submit.disabled&&modal.parentNode)modal.parentNode.removeChild(modal)}
+ var cancel=button(row,'Cancel','btn',close);
+ var submit=add(row,'button','Add task','btn primary');submit.type='submit';
+ form.onsubmit=function(e){
+   e.preventDefault();if(submit.disabled||!entry.value.trim())return;
+   submit.disabled=cancel.disabled=entry.disabled=true;submit.textContent='Adding…';
+   todoPost({action:'add',title:entry.value.trim(),name:list,date:dateKey(new Date())},function(r){
+     submit.disabled=cancel.disabled=entry.disabled=false;submit.textContent='Add task';
+     if(!r.ok){msg.textContent=r.error;msg.className='error';return}
+     data.todo=r.todo;close();if(tab==='Home')renderQuiet();
+     var panel=document.querySelector('.home-tasks');if(panel)panel.scrollTop=0
+   })
+ };
+ modal.onkeydown=function(e){if(e.key==='Escape')close()};
+ modal.onclick=function(e){if(e.target===modal)close()};entry.focus()
+}
+function renderTasks(panel){
+ var t=data.todo||{},enabled=t.state&&t.state!=='unconfigured',today=dateKey(new Date()),items=[];
+ if(enabled){
+   var h=panel.querySelector('h2');h.classList.add('task-heading');
+   if(t.name){
+     var plus=button(h,'+','task-plus',function(){taskDialog(t.name)});
+     plus.setAttribute('aria-label','Add Microsoft To Do task');plus.title='Add to '+t.name
+   }
+   if(t.state==='loading')add(panel,'div','Checking To Do…','note');
+   if(t.message)add(panel,'div',(t.state==='stale'?'Cached · ':'')+t.message,'note');
+   (t.tasks||[]).forEach(function(v){
+     if(v.date===today)items.push({name:v.title,list:'To Do · '+t.name})
+   })
+ }
+ var d=data.trello||{state:'loading'};
+ if(!enabled&&!statusMessage(panel,d))return;
+ if(enabled&&['stale','error'].indexOf(d.state)>=0)add(panel,'div',d.state==='error'?'Trello unavailable.':'Cached Trello tasks.','note');
+ var cards=[];
+ (d.lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){
+   if(c.due&&!c.done){var due=new Date(c.due);if(!isNaN(due.getTime())&&dateKey(due)===today)cards.push({name:c.name,list:l.name,due:due})}
+ })});
+ cards.sort(function(a,b){return a.due-b.due});
+ items=items.concat(cards);
+ if(!items.length&&(!enabled||t.state==='ok'))add(panel,'p',enabled?'No open tasks due today.':'No open cards due today.','empty');
+ items.forEach(function(c){var row=add(panel,'div',undefined,'list-item task-row');add(row,'div',c.name,'task-title');add(row,'div',(c.due?localTime(c.due)+' · ':'')+c.list,'muted')})
+}
 function monthRequest(force){var key=monthKey(calendarMonth),old=monthViews[key],generation=monthGeneration;if(monthPending[key]||(!force&&old&&Date.now()-old.at<300000))return;monthPending[key]=true;var x=new XMLHttpRequest();x.open('GET','/api/month?month='+key);x.timeout=25000;function finish(result){if(generation!==monthGeneration)return;delete monthPending[key];monthViews[key]={data:result,at:Date.now()};var keys=Object.keys(monthViews);if(keys.length>12)delete monthViews[keys[0]];if(tab==='Calendar'&&monthKey(calendarMonth)===key)renderQuiet()};x.onload=function(){try{finish(JSON.parse(x.responseText))}catch(e){finish({state:'error'})}};x.onerror=x.ontimeout=function(){finish({state:'error'})};x.send()}
 function dayEvents(items,key){var d=parseDay(key),end=new Date(d.getFullYear(),d.getMonth(),d.getDate()+1),next=dateKey(end);return items.filter(function(e){if(e.all_day)return (e.start||e.day)<next&&(e.end?e.end>key:e.day===key);if(!e.start)return e.day===key;var a=new Date(e.start),b=new Date(e.end||e.start);return a<end&&(b>d||a>=d)})}
 function trackerWrite(path,payload,msg,after){if(habitBusy)return;habitBusy=true;msg.textContent='Saving…';saveJson(path,payload,function(r){habitBusy=false;if(r.ok){habitState=r.habits;after()}else{msg.textContent=r.error||'Could not save.';msg.className='error'}})}
+var dateObserver;
+function sizeDates(grid){
+ var cell=grid.querySelector('.day.with-hijri');
+ function measure(){
+   if(!cell||!cell.clientWidth||!cell.clientHeight)return;
+   var w=cell.clientWidth,h=cell.clientHeight;
+   var pair=h<52&&w>=46;
+   grid.classList.toggle('paired',pair);
+   var size=pair?Math.min(24,(w-10)/2.1,h-10):Math.min(36,(h-15)/1.78,w*.65);
+   grid.style.setProperty('--civil-size',Math.floor(size)+'px');
+   grid.style.setProperty('--lunar-size',Math.floor(size*.74)+'px')
+ }
+ measure();
+ if(window.ResizeObserver){dateObserver=new ResizeObserver(measure);dateObserver.observe(cell)}
+}
 function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap calendar-full');var monthCard=card(wrap,null,'month-card');var head=add(monthCard,'div',undefined,'month-toolbar');var label=add(head,'div',calendarMonth.toLocaleDateString('en-GB',{month:'long',year:'numeric'}),'section-title');var arrows=add(head,'div',undefined,'month-arrows');var prev=add(arrows,'button','‹','btn small');prev.setAttribute('aria-label','Previous month');var next=add(arrows,'button','›','btn small');next.setAttribute('aria-label','Next month');function move(n){var d=new Date(calendarMonth.getFullYear(),calendarMonth.getMonth()+n,1);if(d.getFullYear()<1900||d.getFullYear()>2100)return;calendarMonth=d;selectedDay='';render()};prev.onclick=function(){move(-1)};next.onclick=function(){move(1)};
  head.insertBefore(prev,label);head.appendChild(next);head.removeChild(arrows);
  var today=dateKey(new Date()),key=monthKey(calendarMonth),target=selectedDay||(today.slice(0,7)===key?today:'');
@@ -1734,6 +2202,9 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
      items.push({name:c.name,day:dateKey(new Date(c.due)),start:c.due,task:true})
    }
  })});
+ ((data.todo||{}).tasks||[]).forEach(function(t){
+   items.push({name:t.title,day:t.date,start:t.date,all_day:true,microsoft:true})
+ });
  items.sort(function(a,b){return (b.all_day?1:0)-(a.all_day?1:0)||Date.parse(a.start)-Date.parse(b.start)});
  var mg=add(monthCard,'div',undefined,'month-grid');mg.style.setProperty('--weeks',weeks);
  ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].forEach(function(w){add(mg,'div',w,'day-head')});
@@ -1753,6 +2224,7 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
    if(es.length){var dots=add(c,'div',undefined,'dots');for(var j=0;j<Math.min(es.length,3);j++)add(dots,'span',undefined,'dot')}
    c.onclick=function(){var k=this.dataset.date;selectedDay=selectedDay===k?'':k;render()}
  }
+ if(habitState.hijri)sizeDates(mg);
  var agenda=card(wrap,null,'agenda-card'),ah=add(agenda,'div',undefined,'agenda-head');
  add(ah,'h2',selectedDay?parseDay(selectedDay).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}):'Agenda');
  if(selectedDay)button(ah,'All days','btn small',function(){selectedDay='';render()});
@@ -1769,7 +2241,7 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
      var row=add(group,'div',undefined,'agenda-event'),start=new Date(e.start),end=e.end?new Date(e.end):null;
      var time=e.all_day?'All day':(e.day<k?'00:00':localTime(start));
      var label=add(row,'div',time,'agenda-time');
-     if(e.task)add(label,'small','Trello');else if(!e.all_day&&end)add(label,'small',dateKey(end)>k?'24:00':localTime(end));
+     if(e.microsoft)label.textContent='To Do';else if(e.task)add(label,'small','Trello');else if(!e.all_day&&end)add(label,'small',dateKey(end)>k?'24:00':localTime(end));
      add(row,'div',e.name,'agenda-name')
    })
  });
@@ -1786,7 +2258,12 @@ function score(keys){
  return {blue:b,red:r,missing:keys.length-b-r,rate:b+r?Math.round(100*b/(b+r)):null}
 }
 function runStats(today){
- var keys=Object.keys(habitState.marks||{}).filter(function(k){return k<=today&&dayStatus(k)==='blue'}).sort();
+ var keys=Object.keys(habitState.marks||{}).filter(function(k){return k<=today&&k<habitState.start&&dayStatus(k)==='blue'}).sort();
+ if(habitState.start){
+   for(var cursor=parseDay(habitState.start);dateKey(cursor)<=today;cursor=shift(cursor,1)){
+     var iso=dateKey(cursor);if(dayStatus(iso)==='blue')keys.push(iso)
+   }
+ }
  var prev='',best=0,run=0;
  keys.forEach(function(k){run=prev===dateKey(shift(parseDay(k),-1))?run+1:1;prev=k;best=Math.max(best,run)});
  var end=dayStatus(today)?today:dateKey(shift(parseDay(today),-1));
@@ -1801,8 +2278,8 @@ function markControls(host,key,full){
      trackerWrite('/api/habits/mark',{date:key,color:v[0]},msg,renderQuiet)
    });
    if(!clear)b.setAttribute('aria-pressed',String(active));
-   b.disabled=!key||key>dateKey(new Date())||clear&&!status;
-   b.title=clear?'Remove this mark':v[1]
+   b.disabled=!key||key>dateKey(new Date())||clear&&!(habitState.marks||{})[key];
+   b.title=clear?'Restore the automatic value':v[1]
  })
 }
 function renderTracker(){
@@ -1813,7 +2290,7 @@ function renderTracker(){
  var toolbar=card(wrap,null,'checkin');
  var selected=add(toolbar,'div',undefined,'selected-date');
  add(selected,'strong',key===today?'Today':shortDate(key));
- add(selected,'small',dayStatus(key)==='blue'?'Avoided':dayStatus(key)==='red'?'Did it':Object.keys(habitState.marks||{}).length?'Unmarked':'Log your first day');
+ add(selected,'small',dayStatus(key)==='blue'?((habitState.marks||{})[key]?'Avoided':'Auto · Avoided'):dayStatus(key)==='red'?'Did it':Object.keys(habitState.marks||{}).length?'Unmarked':'Log your first day');
  if(key!==today)button(toolbar,'Today','return-now',function(){focusDay='';renderQuiet()});
  markControls(toolbar,key,true);
  var top=card(wrap,null,'run-card');
@@ -1861,7 +2338,7 @@ function renderTracker(){
    ['red','blue'].forEach(function(c){var fill=add(bar,'div',undefined,c);fill.style.height=(count?100*stat[c]/count:0)+'%'});
    add(col,'small',['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][index])
  });
- add(pattern,'div','Avoided / recorded days','record-note')
+ add(pattern,'div','Avoided / tracked days','record-note')
 }
 function renderCSV(box){
  var info=add(box,'div',undefined,'csv-info');
@@ -2065,10 +2542,11 @@ function renderSettings(){
  var updatesPane=pane('Updates','Manage local dashboard releases.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
-  var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
+  todoSetup(integrations);
+ var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
   field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
 }
- function render(){relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
+ function render(){if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
  function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
  var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); document.getElementById('date').textContent=d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
  var previous='',manualBusy=false; function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
@@ -2143,6 +2621,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith('/api/state'):
             force = 'refresh=1' in self.path.split('?', 1)[-1].split('&')
             workers = []
+            if ms_account.get('refresh') and (force or time.monotonic()-ms_last>=180):
+                worker = threading.Thread(target=ms_sync,args=(force,),daemon=True)
+                worker.start()
+                workers.append(worker)
             for name in sources:
                 worker = threading.Thread(target=update, args=(name, force), daemon=True)
                 worker.start()
@@ -2156,6 +2638,7 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(.1)
             with lock:
                 state = {n: results.get(n, dict(cache[n], state='stale') if n in cache else {'state': 'loading'}) for n in sources}
+                state['todo']=ms_view
                 meta = {'pin_set': pin_configured(config), 'habits': json.loads(json.dumps(habits)), 'refresh_pending': bool(busy)}
             self._send_json({'data': state, 'meta': meta})
         else:
@@ -2179,6 +2662,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._send_json({'ok':False,'error':'Invalid request'},400); return
+        if self.path=='/api/todo':
+            response,status=ms_request(payload)
+            self._send_json(response,status)
+            return
         status = 200
         response = {'ok':False,'error':'Unlock settings first'}
         with lock:
