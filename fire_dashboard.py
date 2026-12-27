@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v7. Run with python fire_dashboard_v7.py.
+"""Local Fire tablet dashboard v8. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
 Map outlines from Natural Earth, simplified in a Muscat-centred projection.
 """
+import ast
+import stat
 import calendar as pycal
 import datetime as dt
 import getpass
@@ -30,6 +32,225 @@ CONFIG = ROOT / 'config.json'
 CACHE = ROOT / 'cache.json'
 HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
+
+# Local, opt-in update protocol. Keep these two constants in future releases.
+DASHBOARD_VERSION = 8
+DASHBOARD_UPDATE_PROTOCOL = 1
+DOWNLOADS = Path('/sdcard/Download')
+ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
+UPDATE_PENDING = ROOT / 'update_pending.py'
+UPDATE_BACKUP = ROOT / 'update_previous.py'
+UPDATE_STATUS = ROOT / 'update_status.json'
+UPDATE_LIMIT = 4 * 1024 * 1024
+UPDATE_NAME = re.compile(r'fire_dashboard_v([1-9][0-9]{0,5})(?:\s*\([0-9]+\))?\.py')
+update_guard = threading.Lock()
+update_started = False
+
+
+def update_candidate():
+    """Return the highest version above this release, never an arbitrary path."""
+    try:
+        candidates = []
+        for path in DOWNLOADS.iterdir():
+            match = UPDATE_NAME.fullmatch(path.name)
+            if not match or int(match[1]) <= DASHBOARD_VERSION:
+                continue
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= UPDATE_LIMIT:
+                    continue
+                candidates.append((int(match[1]), info.st_mtime_ns, path.name, info.st_size))
+            except OSError:
+                continue
+        if not candidates:
+            return None, True
+        version, modified, name, size = max(candidates)
+        return {'version': version, 'name': name, 'size': size,
+                'id': hashlib.sha256(f'{name}:{modified}:{size}'.encode()).hexdigest()}, True
+    except OSError:
+        return None, False
+
+
+def update_status():
+    candidate, readable = update_candidate()
+    status = read_json(UPDATE_STATUS)
+    if status.get('state') == 'installing' and time.time() - status.get('at', 0) > 90:
+        status = {'state': 'interrupted', 'message': 'The previous update did not report completion. Check the running version before retrying.'}
+    return {'version': DASHBOARD_VERSION, 'candidate': candidate, 'downloads_access': readable,
+            'stable_install': Path(__file__).resolve() == ACTIVE_SCRIPT.resolve(),
+            'result': status}
+
+
+def _write_private(path, content):
+    tmp = path.with_suffix('.writing')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# The worker is launched as a separate Python process and survives the old HTTP server.
+# It only starts the validated local release; on a failed health check it restores
+# the private copy of the previous release.
+UPDATE_WORKER = r"""
+import http.client, json, os, shutil, socket, subprocess, sys, time
+from pathlib import Path
+active, staged, backup, status, log = map(Path, sys.argv[1:6])
+old, target = map(int, sys.argv[6:8])
+
+def record(state, message):
+    tmp = status.with_suffix('.worker-tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump({'state': state, 'message': message, 'at': time.time(), 'target': target}, f)
+    os.replace(tmp, status)
+
+def health():
+    c = http.client.HTTPConnection('127.0.0.1', 8080, timeout=1)
+    try:
+        c.request('GET', '/api/update/health')
+        r = c.getresponse()
+        return json.loads(r.read()).get('version') if r.status == 200 else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        c.close()
+
+def port_open():
+    try:
+        with socket.create_connection(('127.0.0.1',8080),timeout=.5):
+            return True
+    except OSError:
+        return False
+
+def launch():
+    with log.open('ab') as out:
+        return subprocess.Popen([sys.executable, str(active)], stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=out, start_new_session=True)
+
+def healthy(proc, version):
+    end = time.monotonic() + 18
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            return False
+        if health() == version:
+            time.sleep(.4)
+            return proc.poll() is None and health() == version
+        time.sleep(.4)
+    return False
+
+def stop(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=4)
+
+def restore():
+    # Keep the backup for manual recovery as well.
+    tmp = active.with_suffix('.restoring')
+    shutil.copyfile(backup, tmp)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, active)
+
+proc = None
+replaced = False
+try:
+    end = time.monotonic() + 12
+    while port_open() and time.monotonic() < end:
+        time.sleep(.2)
+    if port_open():
+        record('failed', 'The previous server did not stop; no files were replaced.')
+        sys.exit(1)
+    os.replace(staged, active)
+    replaced = True
+    proc = launch()
+    if not healthy(proc, target):
+        raise RuntimeError('New release did not pass health check')
+    record('installed', f'Version {target} installed successfully.')
+except Exception:
+    try:
+        stop(proc)
+        if replaced:
+            restore()
+        proc = launch()
+        if healthy(proc, old):
+            record('rolled_back', f'Update failed. Version {old} was restored.')
+        else:
+            stop(proc)
+            record('failed', 'Could not restart the previous version. Open Termux and check dashboard.log.')
+    except Exception:
+        record('failed', 'Recovery failed. Open Termux and check dashboard.log.')
+finally:
+    try:
+        staged.unlink(missing_ok=True)
+    except OSError:
+        pass
+"""
+
+
+def begin_dashboard_update(candidate_id):
+    """Only invoked after same-origin and PIN session checks."""
+    global update_started
+    with update_guard:
+        if update_started:
+            raise ValueError('An update is already running.')
+        if Path(__file__).resolve() != ACTIVE_SCRIPT.resolve():
+            raise ValueError('Start fire_dashboard.py using the one-time updater first.')
+        candidate, readable = update_candidate()
+        if not readable or not candidate or candidate_id != candidate['id']:
+            raise ValueError('The update file changed or is missing. Check for updates again.')
+        path = DOWNLOADS / candidate['name']
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, 'rb') as f:
+            before = os.fstat(f.fileno())
+            if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= UPDATE_LIMIT:
+                raise ValueError('Invalid update file.')
+            fingerprint = hashlib.sha256(f'{path.name}:{before.st_mtime_ns}:{before.st_size}'.encode()).hexdigest()
+            if fingerprint != candidate_id:
+                raise ValueError('The file changed. Check for updates again.')
+            release = f.read(UPDATE_LIMIT + 1)
+            after = os.fstat(f.fileno())
+        if len(release) != before.st_size or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
+            raise ValueError('The download is incomplete or changed. Try again.')
+        try:
+            tree = ast.parse(release, filename=path.name)
+            compile(tree, path.name, 'exec')
+        except (SyntaxError, ValueError, UnicodeError):
+            raise ValueError('The new file is not valid Python. No changes made.')
+        markers = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and type(node.value.value) is int:
+                for item in node.targets:
+                    if isinstance(item, ast.Name) and item.id in ('DASHBOARD_VERSION', 'DASHBOARD_UPDATE_PROTOCOL'):
+                        markers[item.id] = node.value.value
+        if markers != {'DASHBOARD_VERSION': candidate['version'], 'DASHBOARD_UPDATE_PROTOCOL': DASHBOARD_UPDATE_PROTOCOL}:
+            raise ValueError('This file is not a compatible dashboard release. No changes made.')
+        _write_private(UPDATE_BACKUP, ACTIVE_SCRIPT.read_bytes())
+        _write_private(UPDATE_PENDING, release)
+        save_json(UPDATE_STATUS, {'state': 'installing', 'target': candidate['version'],
+                                  'at': time.time(), 'message': 'Installing and checking the new version…'})
+        try:
+            with (Path.home() / 'dashboard.log').open('ab') as out:
+                subprocess.Popen([sys.executable, '-c', UPDATE_WORKER, str(ACTIVE_SCRIPT),
+                                  str(UPDATE_PENDING), str(UPDATE_BACKUP), str(UPDATE_STATUS),
+                                  str(Path.home() / 'dashboard.log'), str(DASHBOARD_VERSION),
+                                  str(candidate['version'])], stdin=subprocess.DEVNULL,
+                                 stdout=out, stderr=out, start_new_session=True)
+        except OSError:
+            save_json(UPDATE_STATUS, {'state': 'failed', 'message': 'Could not start the updater. No changes made.'})
+            UPDATE_PENDING.unlink(missing_ok=True)
+            raise
+        update_started = True
+        return {'ok': True, 'target': candidate['version']}
+
+
+
 
 
 def read_json(path):
@@ -144,7 +365,7 @@ def habit_change(payload, importing=False):
 
 
 def fetch(url):
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/7.0'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/8.0'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -725,7 +946,15 @@ button:active{filter:brightness(1.22)}
  .header-left .date{display:block;font-size:12px}
 }
 
-</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><aside class="sidebar" id="tabs"></aside><main class="content" id="content"></main></div><script>
+.update-badge{background:#244d3b!important;border-color:#6ec8a1!important;color:#b2f5cd!important;font-weight:700;white-space:nowrap}
+.update-version{display:flex;justify-content:space-between;align-items:center;border:1px solid #3b4e63;background:#1b3048;padding:15px;border-radius:12px;font-size:16px}
+.update-version span{color:#9fd2ff;font-weight:700}
+.update-detail{margin:14px 0;white-space:pre-line;overflow-wrap:anywhere;font-size:15px;line-height:1.5}
+.update-controls{gap:8px;flex-wrap:wrap}.update-controls .btn{min-height:46px}
+.update-badge[hidden],.update-controls [hidden]{display:none!important}
+@media(max-width:890px){.update-badge{font-size:13px;padding:7px 9px;min-width:0}}
+@media(max-width:540px){.update-badge{font-size:12px;padding:6px}}
+</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><aside class="sidebar" id="tabs"></aside><main class="content" id="content"></main></div><script>
 (function(){
 var tabs=['Home','Calendar','Timeline','Weather','Trello','Tracker','AI'];
 var tab='Home';
@@ -733,7 +962,7 @@ var data={};
 var settingsUnlocked=false;
 var settingsToken='';
 var unlockTimer;
-function lockSettings(redraw){if(settingsToken)saveJson('/api/settings/lock',{token:settingsToken},function(){});settingsUnlocked=false;settingsToken='';clearTimeout(unlockTimer);if(redraw)render()}
+function lockSettings(redraw){updateConfirm='';if(settingsToken)saveJson('/api/settings/lock',{token:settingsToken},function(){});settingsUnlocked=false;settingsToken='';clearTimeout(unlockTimer);if(redraw)render()}
 function opened(r){if(tab!=='Settings'){saveJson('/api/settings/lock',{token:r.token},function(){});return}settingsUnlocked=true;settingsToken=r.token||'';clearTimeout(unlockTimer);unlockTimer=setTimeout(function(){lockSettings(tab==='Settings')},300000);render()}
 var pinSet=false;
 var content=document.getElementById('content');
@@ -755,6 +984,7 @@ function symbol(name){
  AI:'<path d="M11 2Q10 11 2 12q8 1 9 10 1-9 9-10-8-1-9-10ZM19 2v5m-2.5-2.5h5"/>',
  Connections:'<path d="M4 8h16l-5-5m5 13H4l5 5"/>',
  Display:'<rect x="2" y="4" width="20" height="14" rx="3"/><path d="M12 18v3m-4 0h8"/>',
+ Updates:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
  PIN:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
  Settings:'<path d="m10 2-1 3-2 1-3-.5-2 3.4 2.2 2V13L2 15l2 3.5 3-.5 2 1 1 3h4l1-3 2-1 3 .5 2-3.5-2.2-2v-2L22 9l-2-3.5-3 .5-2-1-1-3Z"/><circle cx="12" cy="12" r="3.5"/>'
  };
@@ -1067,6 +1297,78 @@ function option(box,label,key,options){
    catch(e){note.textContent='Storage unavailable · Changes last until reload';note.className='error'}
  },label)
 }
+var updateState=null, updateBusy=false, updateConfirm='', updateChecking=false;
+function updateRequest(cb){
+ var x=new XMLHttpRequest();x.open('GET','/api/update/status');x.timeout=5000;
+ x.onload=function(){try{cb(x.status===200?JSON.parse(x.responseText):null)}catch(e){cb(null)}};
+ x.onerror=x.ontimeout=function(){cb(null)};x.send()
+}
+function paintUpdate(){
+ var s=updateState||{}, c=s.candidate, result=s.result||{};
+ var badge=document.getElementById('updateBadge');
+ badge.hidden=!c&&!updateBusy;badge.textContent=updateBusy?'Updating…':(c?'↑ Update v'+c.version:'');
+ badge.disabled=updateBusy;
+ var current=document.getElementById('updateCurrent');if(!current)return;
+ current.textContent=s.version?'Version '+s.version:'Checking…';
+ var detail=document.getElementById('updateDetail'),install=document.getElementById('updateInstall'),
+     cancel=document.getElementById('updateCancel'),check=document.getElementById('updateCheck');
+ var valid=!!c&&s.stable_install&&!updateBusy;
+ if(c&&updateConfirm&&updateConfirm!==c.id)updateConfirm='';
+ if(!c)updateConfirm='';
+ if(updateBusy){detail.textContent='Installing the update and checking the server. Please wait…'}
+ else if(!s.version){detail.textContent='Checking Downloads for new releases…'}
+ else if(!s.stable_install){detail.textContent='One-time setup needed: run the dashboard as fire_dashboard.py in Termux.'}
+ else if(!s.downloads_access){detail.textContent='Downloads is not accessible. Grant Termux storage access first.'}
+ else if(c){detail.textContent='Version '+c.version+' available · '+c.name+' ('+Math.ceil(c.size/1024)+' KB)'+(updateConfirm?'\nConfirm that you trust this file. It will run with Termux permissions.':'')}
+ else{detail.textContent='No newer dashboard file found in Downloads.'}
+ var msg=document.getElementById('updateResult');
+ if(!updateBusy){msg.textContent=result.message||'';msg.className=result.state==='installed'?'success':(['failed','rolled_back','interrupted'].indexOf(result.state)>=0?'error':'note')}
+ install.hidden=!c||!s.stable_install;install.disabled=!valid;
+ install.textContent=updateConfirm?'Confirm installation':(c?'Install v'+c.version:'Install update');
+ cancel.hidden=!updateConfirm||updateBusy;
+ check.disabled=updateChecking||updateBusy;check.textContent=updateChecking?'Checking…':'Check for updates';
+}
+function checkUpdate(){
+ if(updateBusy||updateChecking)return;
+ updateChecking=true;paintUpdate();
+ updateRequest(function(r){updateChecking=false;if(r)updateState=r;paintUpdate()})
+}
+function openUpdates(){
+ tab='Settings';section='Updates';content.scrollTop=0;render();checkUpdate()
+}
+function waitForUpdate(target,attempt){
+ updateRequest(function(r){
+  if(r&&r.version===target&&r.result&&r.result.state==='installed'){location.reload();return}
+  if(r&&r.result&&r.result.target===target&&['rolled_back','failed'].indexOf(r.result.state)>=0){
+   updateBusy=false;updateState=r;paintUpdate();return
+  }
+  if(attempt>=40){updateBusy=false;if(r)updateState=r;paintUpdate();var msg=document.getElementById('updateResult');if(msg){msg.textContent='Could not confirm the restart. Refresh WallPanel or check dashboard.log in Termux.';msg.className='error'}return}
+  setTimeout(function(){waitForUpdate(target,attempt+1)},1500)
+ })
+}
+function installUpdate(){
+ var c=updateState&&updateState.candidate;
+ if(!c||updateBusy||!settingsUnlocked)return;
+ if(updateConfirm!==c.id){updateConfirm=c.id;paintUpdate();return}
+ updateConfirm='';updateBusy=true;paintUpdate();
+ saveJson('/api/update/install',{token:settingsToken,id:c.id},function(r,status){
+  if(r.ok||status===0){setTimeout(function(){waitForUpdate(c.version,0)},1200);return}
+  updateBusy=false;paintUpdate();var msg=document.getElementById('updateResult');
+  if(msg){msg.textContent=r.error||'Update could not start.';msg.className='error'}
+ })
+}
+function renderUpdatePane(pane){
+ var line=add(pane,'div',undefined,'update-version');
+ add(line,'strong','Installed version');add(line,'span','Checking…').id='updateCurrent';
+ add(pane,'p','','update-detail').id='updateDetail';
+ add(pane,'p','Only install a dashboard Python file you trust. Files never run automatically.','note');
+ var row=add(pane,'div',undefined,'row wrap update-controls');
+ button(row,'Check for updates','btn',checkUpdate).id='updateCheck';
+ button(row,'Install update','btn primary',installUpdate).id='updateInstall';
+ button(row,'Cancel','btn',function(){updateConfirm='';paintUpdate()}).id='updateCancel';
+ add(pane,'p','','note').id='updateResult';paintUpdate()
+}
+
 function renderSettings(){
  var wrap=add(content,'div',undefined,'control-room');
  if(!settingsUnlocked){
@@ -1084,7 +1386,7 @@ function renderSettings(){
  var lock=button(head,'Lock settings','btn small',function(){lockSettings(true)});
  var grid=add(wrap,'div',undefined,'controls-grid');
  var menu=add(grid,'div',undefined,'setting-menu'),box=card(grid,null,'setting-pane');
- var panels=['Display','Weather','Connections','PIN'];
+ var panels=['Display','Weather','Connections','PIN','Updates'];
  panels.forEach(function(t,i){
    var b=button(menu,undefined,section===t?'current':'',function(){
      if(section===t)return;
@@ -1112,6 +1414,7 @@ function renderSettings(){
  option(weather,'Hourly strip on Home','hours',toggle);
  var integrations=pane('Connections','Only fill in the values you want to change. Saved credentials stay hidden.');
  var pinCard=pane('PIN','Settings lock when you leave this screen or after five minutes.');
+ var updatesPane=pane('Updates','Manage local dashboard releases.');renderUpdatePane(updatesPane);
  var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
   var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
   field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
@@ -1120,7 +1423,7 @@ function renderSettings(){
  function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
  var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); document.getElementById('date').textContent=d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
  var previous='',manualBusy=false; function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
- var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; applyPrefs();tick(); render(); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
+ var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
 })();</script></body></html>'''
 
 
@@ -1182,6 +1485,10 @@ class Handler(BaseHTTPRequestHandler):
         elif re.fullmatch(r'/api/weather/(500|5000)(?:\?refresh=1)?',self.path):
             radius = int(self.path.split('?')[0].rsplit('/',1)[1])
             self._send_json(region_data(radius, self.path.endswith('?refresh=1')))
+        elif self.path == '/api/update/health':
+            self._send_json({'version': DASHBOARD_VERSION})
+        elif self.path == '/api/update/status':
+            self._send_json(update_status())
         elif self.path == '/api/battery':
             self._send_json(battery_data())
         elif self.path.startswith('/api/state'):
@@ -1265,6 +1572,13 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/api/settings/lock':
                 sessions.pop(token,None); response={'ok':True}
             elif not valid_session(token): status=403
+            elif self.path == '/api/update/install':
+                try:
+                    response = begin_dashboard_update(str(payload.get('id','')))
+                except ValueError as e:
+                    status=400; response={'ok':False,'error':str(e)}
+                except OSError:
+                    status=500; response={'ok':False,'error':'Could not prepare update. No changes made.'}
             elif self.path == '/api/settings/change-pin':
                 new_pin=str(payload.get('new_pin',''))
                 if not verify_pin(config,str(payload.get('pin',''))): status=403; response={'ok':False,'error':'Wrong PIN'}
@@ -1292,7 +1606,11 @@ class Handler(BaseHTTPRequestHandler):
                     response={'ok':True}
                 except ValueError as e: status=400; response={'ok':False,'error':str(e)}
             else: status=404
-        self._send_json(response,status)
+        try:
+            self._send_json(response,status)
+        finally:
+            if self.path == '/api/update/install' and response.get('ok'):
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
         return
         self.send_error(404)
 
@@ -1301,6 +1619,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    server = ThreadingHTTPServer(('127.0.0.1', 8080), Handler)
-    print('Fire Dashboard v7 running at http://127.0.0.1:8080', flush=True)
-    server.serve_forever()
+    with ThreadingHTTPServer(('127.0.0.1', 8080), Handler) as server:
+        print(f'Fire Dashboard v{DASHBOARD_VERSION} running at http://127.0.0.1:8080', flush=True)
+        server.serve_forever()
