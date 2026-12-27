@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v6. Habit tracking, month navigation,
-secondary civil Hijri calendar, Home task tile and V4 integrations.
+"""Local Fire tablet dashboard v7. Run with python fire_dashboard_v7.py.
+Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
+Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
+unit conversions, city selection, rounded values and rain + showers totals.
+Map outlines from Natural Earth, simplified in a Muscat-centred projection.
 """
 import calendar as pycal
 import datetime as dt
@@ -8,6 +11,7 @@ import getpass
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import sys
@@ -89,6 +93,8 @@ if 'pc' in config:
     config.pop('pc', None)
     save_json(CONFIG, config)
 cache = read_json(CACHE)
+if not cache.get('weather',{}).get('hours'):
+    cache.pop('weather',None)  # A v6 cache has no forecast times.
 lock = threading.Lock()
 feed_lock = threading.Lock()
 feed_snapshot = {'url': None, 'at': 0, 'body': None}
@@ -138,7 +144,7 @@ def habit_change(payload, importing=False):
 
 
 def fetch(url):
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/5.0'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/7.0'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -277,23 +283,120 @@ def trello_data():
     }
 
 
+# Locations are city centres. The two map layers use the same Muscat-centred
+# azimuthal equidistant projection as the embedded Natural Earth basemaps.
+MUSCAT = ('Muscat', 23.59, 58.41)
+REGIONS = {
+    500: [('Sohar',24.35,56.73), ('Nizwa',22.93,57.53), ('Sur',22.57,59.53),
+          ('Duqm',19.67,57.70), ('Masirah',20.66,58.89), ('Ibri',23.23,56.52),
+          ('Dubai',25.20,55.27), ('Abu Dhabi',24.45,54.38), ('Khasab',26.18,56.25),
+          ('Jask',25.64,57.77), ('Chabahar',25.29,60.64), ('Gwadar',25.13,62.32),
+          ('Fahud',22.35,56.48), ('Haima',19.96,56.28)],
+    5000: [('Salalah',17.02,54.09), ('Riyadh',24.71,46.68), ('Karachi',24.86,67.01),
+           ('Mumbai',19.08,72.88), ('Delhi',28.61,77.21), ('Dhaka',23.81,90.41),
+           ('Colombo',6.93,79.86), ('Malé',4.18,73.51), ('Tehran',35.69,51.39),
+           ('Tashkent',41.30,69.24), ('Istanbul',41.01,28.98), ('Cairo',30.04,31.24),
+           ('Addis Ababa',9.03,38.74), ('Nairobi',-1.29,36.82), ('Mogadishu',2.05,45.32),
+           ('Moscow',55.76,37.62), ('Almaty',43.24,76.89), ('Sana’a',15.37,44.19)]
+}
+OMAN = dt.timezone(dt.timedelta(hours=4))
+MAP_CACHE = ROOT / 'weather_regions.json'
+regional_cache = read_json(MAP_CACHE)
+regional_locks = {r: threading.Lock() for r in REGIONS}
+regional_save = threading.Lock()
+regional_attempts = {}
+
+
+def map_position(lat, lon):
+    a, b, delta = map(math.radians, (MUSCAT[1], lat, lon - MUSCAT[2]))
+    x = math.cos(b) * math.sin(delta)
+    y = math.cos(a) * math.sin(b) - math.sin(a) * math.cos(b) * math.cos(delta)
+    z = math.sin(a) * math.sin(b) + math.cos(a) * math.cos(b) * math.cos(delta)
+    norm = math.hypot(x, y)
+    distance = 6371.0088 * math.atan2(norm, z)
+    scale = distance / norm if norm else 0
+    return round(scale*x, 2), round(-scale*y, 2), round(distance)
+
+
+WEATHER_KEYS = {'temp':'temperature_2m','code':'weather_code','day':'is_day',
+                'wind':'wind_speed_10m','direction':'wind_direction_10m',
+                'gust':'wind_gusts_10m','rain':'rain','showers':'showers',
+                'humidity':'relative_humidity_2m','chance':'precipitation_probability'}
+
+
+def weather_point(place, forecast):
+    def record(section, i=None):
+        def get(key):
+            val = section.get(key)
+            if i is None:
+                return val
+            return val[i] if isinstance(val, list) and i < len(val) else None
+        values = {k:get(v) for k,v in WEATHER_KEYS.items()}
+        rain, showers = values['rain'], values.pop('showers')
+        values['rain'] = None if rain is None or showers is None else round(rain+showers, 2)
+        values['time'] = get('time')
+        return values
+    current = forecast['current']
+    row = record(current)
+    hourly = forecast['hourly']
+    row['hours'] = [record(hourly, i) for i, hour in enumerate(hourly['time'])
+                    if hour > row['time']][:12]
+    if row['temp'] is None or len(row['hours']) < 12:
+        raise ValueError('Incomplete forecast')
+    row['name'] = place[0]
+    row['x'],row['y'],row['km'] = map_position(*place[1:])
+    row['interval'] = current.get('interval',900)//60
+    if 'daily' in forecast:
+        row['high'] = forecast['daily']['temperature_2m_max'][0]
+        row['low'] = forecast['daily']['temperature_2m_min'][0]
+    return row
+
+
+def forecasts(places, home=False):
+    q = {'latitude':','.join(str(p[1]) for p in places),
+         'longitude':','.join(str(p[2]) for p in places),
+         'timezone':'Asia/Muscat', 'forecast_days':2,
+         'current':','.join(v for k,v in WEATHER_KEYS.items() if k!='chance'),
+         'hourly':','.join(WEATHER_KEYS.values())}
+    if home:
+        q['daily']='temperature_2m_max,temperature_2m_min'
+    raw = json.loads(fetch('https://api.open-meteo.com/v1/forecast?' + urlencode(q)))
+    rows = raw if isinstance(raw,list) else [raw]
+    if len(rows)!=len(places):
+        raise ValueError('Missing locations')
+    return [weather_point(place, item) for place,item in zip(places,rows)]
+
+
 def weather_data():
-    # Fixed city-level coordinates; no location permission or account credentials.
-    q = urlencode({'latitude': 23.59, 'longitude': 58.41, 'timezone': 'Asia/Muscat', 'forecast_days': 1,
-        'current': 'temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,is_day',
-        'daily': 'temperature_2m_max,temperature_2m_min'})
-    d = json.loads(fetch('https://api.open-meteo.com/v1/forecast?' + q))
-    c, daily = d['current'], d['daily']
-    code = int(c['weather_code'])
-    if code == 0: desc, icon = 'Clear skies', '☀' if c.get('is_day') else '☾'
-    elif code in (1, 2): desc, icon = 'Partly cloudy', '⛅'
-    elif code == 3: desc, icon = 'Cloudy', '☁'
-    elif code in (45, 48): desc, icon = 'Fog', '≋'
-    elif code in (71, 73, 75, 77, 85, 86): desc, icon = 'Snow', '❄'
-    elif code >= 95: desc, icon = 'Thunderstorms', '⚡'
-    elif code in (51,53,55,56,57,61,63,65,66,67,80,81,82): desc, icon = 'Rain', '☂'
-    else: desc, icon = 'Conditions unavailable', '☁'
-    return {'state':'ok','temp':c.get('temperature_2m'),'humidity':c.get('relative_humidity_2m'),'wind':c.get('wind_speed_10m'), 'high':daily['temperature_2m_max'][0],'low':daily['temperature_2m_min'][0],'desc':desc,'icon':icon}
+    return dict(forecasts([MUSCAT],True)[0], state='ok')
+
+
+def region_data(radius, refresh):
+    # Never block Home or other connections while fetching a map. Collapse
+    # concurrent requests and keep the last successful batch across restarts.
+    key = str(radius)
+    with regional_locks[radius]:
+        old = regional_cache.get(key)
+        age = time.time() - old['fetched'] if old else None
+        if old and 0 <= age < (90 if refresh else 900) and key not in regional_attempts:
+            return old
+        if time.monotonic()-regional_attempts.get(key,-1e9) >= 45:
+            regional_attempts[key] = time.monotonic()
+            try:
+                rows = forecasts([MUSCAT] + REGIONS[radius])
+                new = {'state':'ok', 'points':rows, 'fetched':time.time(),
+                       'updated':dt.datetime.now(OMAN).strftime('%d %b %H:%M')}
+                with regional_save:
+                    regional_cache[key] = new
+                    try:
+                        save_json(MAP_CACHE,regional_cache)
+                    except OSError:
+                        pass
+                regional_attempts.pop(key,None)
+                return new
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                pass
+        return dict(old,state='stale') if old else {'state':'error'}
 
 
 sources = {'calendar': (calendar_data, 300), 'trello': (trello_data, 180), 'weather': (weather_data, 900)}
@@ -417,22 +520,221 @@ body{font-size:16px}.topbar{padding:8px 12px;background:#101217;min-height:62px;
 /* V5: new features only; retain V4 palette, navigation, Trello and settings. */
 .home-grid{grid-template-columns:repeat(6,minmax(0,1fr));grid-template-rows:minmax(0,1.08fr) minmax(0,1fr)}
 .home-grid>.home-progress,.home-grid>.home-mini{grid-column:span 3}.home-grid>.home-schedule,.home-grid>.home-tasks,.home-grid>.home-weather{grid-column:span 2}
-.home-progress{justify-content:space-between}.home-tile-clock{font-size:32px;line-height:1;font-weight:800;text-align:center;font-variant-numeric:tabular-nums;flex-shrink:0;color:var(--text)}.home-progress .progress-svg{height:clamp(48px,14vh,100px)}.home-progress .rings{min-height:88px}.home-progress .year-progress{margin-top:4px;padding-top:5px}.home-progress .ring-caption{margin-top:0}.home-progress .ring-name{font-size:15px}.mini-day.current span{border-radius:6px}.mini-day.elapsed{color:#9bc3ff}.mini-day.out{color:#505965}.mini-day{min-height:0}.mini-day span{width:25px;height:25px}.mini-grid{min-height:0}.home-grid .home-mini{overflow:hidden}.home-tasks .task-title{font-weight:700;font-size:15px;overflow-wrap:break-word}.home-tasks .muted{font-size:12px}.home-weather .weather-main{gap:6px}.home-weather .weather-temp{font-size:36px}.home-weather .weather-sun{font-size:38px}.home-weather .weather-stats{flex-wrap:wrap;font-size:13px}.home-weather .weather-stats small{font-size:10px}.home-grid>.card h2{font-size:18px}
+.home-progress{justify-content:space-between}.home-progress .progress-svg{height:clamp(48px,14vh,100px)}.home-progress .rings{min-height:88px}.home-progress .year-progress{margin-top:4px;padding-top:5px}.home-progress .ring-caption{margin-top:0}.home-progress .ring-name{font-size:15px}.mini-day.current span{border-radius:6px}.mini-day.elapsed{color:#9bc3ff}.mini-day.out{color:#505965}.mini-day{min-height:0}.mini-day span{width:25px;height:25px}.mini-grid{min-height:0}.home-grid .home-mini{overflow:hidden}.home-tasks .task-title{font-weight:700;font-size:15px;overflow-wrap:break-word}.home-tasks .muted{font-size:12px}.home-weather .weather-main{gap:6px}.home-weather .weather-temp{font-size:36px}.home-weather .weather-sun{font-size:38px}.home-weather .weather-stats{flex-wrap:wrap;font-size:13px}.home-weather .weather-stats small{font-size:10px}.home-grid>.card h2{font-size:18px}
 .month-toolbar{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-shrink:0}.month-toolbar .section-title{margin:0;font-size:21px;font-weight:700}.month-arrows{display:flex;gap:5px}.month-arrows .btn{min-width:42px;padding:5px 10px;font-size:23px}.habit-controls{display:flex;gap:5px;align-items:center;flex-wrap:wrap;margin:5px 0}.habit-controls .btn{font-size:13px;min-height:40px;padding:5px 8px}.habit-target{font-size:13px;color:var(--muted);flex:1;min-width:40px}.mark-blue{background:#294a72;border-color:#91c3ff}.mark-red{background:#582c36;border-color:#e88f8f}.habit-controls button:disabled{opacity:.45}.habit-message:empty{display:none}.habit-message{font-size:12px;color:var(--danger)}.calendar-full .day{color:var(--text);font-family:inherit;cursor:pointer;overflow:hidden;min-width:0}.calendar-full .day.habit-blue{background:#294a72;border-color:#5b86bb;color:#e8f1ff}.calendar-full .day.habit-red{background:#582c36;border-color:#ab5966;color:#ffe0e4}.calendar-full .day.habit-untracked{background:#1c293a;border-color:#354960;color:#9cacc2}.calendar-full .day.selected{outline:2px solid #fff;outline-offset:-2px}.calendar-full .day.today:not(.selected){outline:2px solid var(--blue);outline-offset:-2px}.calendar-full .day.today:not(.habit-red):not(.habit-blue){background:#232831}.hijri-day{font-size:10px;color:#d5c3a0;white-space:nowrap;line-height:1.1;margin-top:3px}.calendar-legend{font-size:11px;color:var(--muted);padding-top:5px;flex-shrink:0}.agenda-card{display:flex;flex-direction:column}.agenda-head{display:flex;align-items:center;justify-content:space-between;gap:5px;flex-shrink:0}.agenda-head h2{margin:0 0 6px}.agenda-head .btn{font-size:12px;padding:5px 8px}.agenda-scroll{flex:1;min-height:0;overflow:auto}.agenda-group{border-left:3px solid #9bc3ff;padding:3px 0 4px 9px;margin:8px 0 13px}.agenda-group:nth-child(3n+2){border-color:#82e4b3}.agenda-group:nth-child(3n+3){border-color:#ffbc79}.agenda-date{font-weight:800;color:#9bc3ff;font-size:14px;margin:0 0 5px}.agenda-event{padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:break-word}.agenda-event:last-child{border:0}.agenda-name{font-size:15px;font-weight:700}.agenda-event small{font-size:12px;display:block;margin-top:3px}.tracker-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;align-items:start}.tracker-metrics{display:flex;gap:8px}.tracker-metric{flex:1;padding:9px;border:1px solid var(--line);border-radius:10px;background:var(--panel2)}.tracker-metric .big-value{margin:5px 0;color:var(--blue)}.tracker-delta{font-size:18px;font-weight:700;margin-top:10px}.trend-row{display:grid;grid-template-columns:60px 1fr 58px;align-items:center;gap:7px;margin:12px 0;font-size:14px}.trend-track{height:13px;background:#434953;border-radius:6px;overflow:hidden}.trend-fill{display:block;height:100%;background:#9bc3ff;border-radius:6px}.trend-pct{text-align:right}.pattern-row{display:flex;justify-content:space-between;gap:8px;font-size:14px;padding:6px 0;border-bottom:1px solid var(--line)}.tracker-import .label{margin-top:10px}.import-confirm{display:flex;align-items:center;gap:8px;margin:10px 0;font-size:14px}.import-confirm input{width:25px;height:25px;min-height:0;flex-shrink:0}.tracker-import textarea{min-height:65px}.tracker-import .btn{margin-top:8px}
-@media(max-height:450px){.home-grid{height:auto;grid-template-rows:minmax(205px,auto) minmax(180px,auto)}.home-grid>.card{min-height:0}.home-progress .progress-svg{height:75px}.home-tile-clock{font-size:25px}.calendar-full{min-height:390px}}@media(max-width:740px){.home-grid .home-weather h2,.home-grid .home-tasks h2,.home-grid .home-schedule h2{font-size:15px}.home-weather .weather-temp{font-size:28px}.home-weather .weather-sun{font-size:28px}.home-weather .weather-stats{font-size:11px;gap:5px}.home-weather .weather-desc{font-size:12px}.home-tasks .task-title{font-size:13px}.home-progress .ring-name{font-size:13px}.home-progress .ring-caption{font-size:11px}.month-toolbar .section-title{font-size:17px}.habit-controls .btn{font-size:11px}.hijri-day{font-size:9px}.calendar-full .day-num{font-size:17px}.calendar-full .month-grid{gap:3px}.agenda-name{font-size:13px}}@media(max-width:480px){.home-grid{height:auto;grid-template-columns:1fr;grid-template-rows:auto}.home-grid>.card{grid-column:1;min-height:180px}.tracker-grid{grid-template-columns:1fr}}
+@media(max-height:450px){.home-grid{height:auto;grid-template-rows:minmax(205px,auto) minmax(180px,auto)}.home-grid>.card{min-height:0}.home-progress .progress-svg{height:75px}.calendar-full{min-height:390px}}@media(max-width:740px){.home-grid .home-weather h2,.home-grid .home-tasks h2,.home-grid .home-schedule h2{font-size:15px}.home-weather .weather-temp{font-size:28px}.home-weather .weather-sun{font-size:28px}.home-weather .weather-stats{font-size:11px;gap:5px}.home-weather .weather-desc{font-size:12px}.home-tasks .task-title{font-size:13px}.home-progress .ring-name{font-size:13px}.home-progress .ring-caption{font-size:11px}.month-toolbar .section-title{font-size:17px}.habit-controls .btn{font-size:11px}.hijri-day{font-size:9px}.calendar-full .day-num{font-size:17px}.calendar-full .month-grid{gap:3px}.agenda-name{font-size:13px}}@media(max-width:480px){.home-grid{height:auto;grid-template-columns:1fr;grid-template-rows:auto}.home-grid>.card{grid-column:1;min-height:180px}.tracker-grid{grid-template-columns:1fr}}
 
 
 .header-left{display:flex;align-items:center;gap:12px;min-width:0}.settings-shortcut{width:48px;min-width:48px;height:48px;padding:0;font-size:26px;flex-shrink:0}.settings-shortcut.active{background:#294a72;border-color:#91c3ff}.refresh-icon{display:inline-block;margin-right:6px;font-size:20px;line-height:1}.refreshing .refresh-icon{animation:refresh-spin .8s linear infinite}.refreshing{opacity:.85}.refresh-ok{border-color:#82e4b3!important}.refresh-error{border-color:#ff9299!important}@keyframes refresh-spin{to{transform:rotate(360deg)}}.event-lane{flex:0 0 58px;min-height:58px;max-height:58px}.timed-block{top:50%;bottom:auto;height:42px;min-height:42px;max-height:42px;transform:translateY(-50%)}.timeline-chart-inner{height:auto;min-height:100%}.timeline-lanes{flex:1 0 auto}.lane-caption{overflow:hidden}.lane-caption small{flex-shrink:0}.timeline-chart{overflow:auto}@media(max-width:740px){.header-left{gap:7px}.settings-shortcut{width:42px;min-width:42px;height:42px;min-height:42px}.event-lane{flex-basis:52px;min-height:52px;max-height:52px}.timed-block{height:38px;min-height:38px;max-height:38px}}@media(max-width:480px){.header-left .date{font-size:11px}.header-left .timebox{gap:5px}.refresh-icon{margin-right:3px}}
+/* Home and shared tablet controls */
+button{cursor:pointer;font-family:inherit;color:inherit;touch-action:manipulation}
+button:focus-visible{outline:2px solid #a5e3ff;outline-offset:2px}
+button:active{filter:brightness(1.22)}
+.still .refresh-icon{animation:none}
+.clock{white-space:nowrap}
+.sidebar{display:flex;flex-direction:column;gap:5px}
+.tabbtn{margin:0;min-height:45px;max-height:75px;flex:1 0 45px;padding:3px 0}
+.home-grid{grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:minmax(0,1.05fr) minmax(0,1fr)}
+.home-grid>.home-progress{grid-column:span 7;background:linear-gradient(120deg,#1b222f,#171b22 60%)}
+.home-grid>.home-mini{grid-column:span 5}
+.balanced .home-grid>.home-progress,.balanced .home-grid>.home-mini{grid-column:span 6}
+.home-grid>.home-schedule,.home-grid>.home-tasks,.home-grid>.home-weather{grid-column:span 4}
+.home-progress .rings{min-height:0;align-items:stretch;gap:2px}
+.home-progress .ring-unit{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:0}
+.ring-graphic{flex:1 1 0;min-height:0;width:100%;position:relative}
+.home-progress .progress-svg{position:absolute;top:0;left:0;width:100%;height:100%;margin:0}
+.home-progress .ring-caption{font-size:13px;margin-top:2px}
+.home-progress .year-progress{padding:9px 4px 1px;margin-top:10px}
+.home-progress .ring-name{font-size:16px}
+.year-labels{font-size:14px}.year-fill,.year-check{background:#c6afff}.year-track{margin:10px 4px 5px}
+.home-grid .home-weather{padding:12px 15px;justify-content:space-between;background:radial-gradient(ellipse at 8% 28%,#223b55,transparent 65%),linear-gradient(150deg,#192737,#141d2a);border-color:#344b62;gap:4px}
+.city-link{background:none;border:none;display:flex;width:100%;align-items:center;justify-content:space-between;font-weight:700;font-size:18px;padding:0;min-height:26px}
+.city-link span{font-size:13px;color:#aad8ff;font-weight:500}
+.sky-hero,.wx-head{display:flex;align-items:center;gap:9px}
+.sky-hero{flex:1.25;justify-content:space-evenly;min-height:53px}
+.sky,.tiny-sky{width:54px;display:inline-block;flex:none;line-height:0}
+.sky svg,.tiny-sky svg{width:100%;height:auto}
+.sky-hero .degrees{font-size:42px;letter-spacing:-1.5px}
+.sky-hero b{font-size:15px}.sky-hero small{font-size:13px;display:block;margin-top:4px;color:#c3dafa;white-space:pre}
+.wx-metrics{display:flex;justify-content:space-between;align-items:center;gap:3px;border-top:1px solid #ffffff20;padding:6px 0;flex:.5}
+.wx-metrics small,.detail-stats small,.forecast-strip small,.wx-head small,.time-strip small{font-size:12px;display:block;color:#b4c7db}
+.wx-metrics strong,.detail-stats strong{display:block;margin-top:4px;font-size:15px}
+.forecast-strip{display:flex;justify-content:space-around;text-align:center;border-radius:11px;background:#080f1955;align-items:center;flex:1.05;min-height:57px;padding:5px}
+.tiny-sky{width:23px;margin:2px auto;display:block}
+.forecast-strip b{font-size:14px;display:block}
+.stamp{font-size:11px;color:#a9bccd;text-align:right}.cached{color:#ffcf83!important}
+/* Weather */
+.weather-page{height:100%;min-height:420px;display:flex;flex-direction:column;gap:8px}
+.wx-toolbar,.control-head,.wx-foot,.wx-caption,.place,.legend,.option{display:flex;align-items:center;justify-content:space-between;gap:9px}
+.wx-toolbar h2,.control-head h2{font-size:24px;margin:0 auto 0 4px;letter-spacing:-.5px}
+.segments{display:flex;background:#12161e;border:1px solid #373f4f;padding:3px;border-radius:13px;gap:3px}
+.segments button,.time-strip button,.setting-menu button,.place{border:1px solid transparent;border-radius:9px;background:none;font-size:14px;font-weight:600;padding:9px 14px;color:#becbdc}
+.segments button{min-width:56px;min-height:35px}
+.segments .chosen,.time-strip .chosen,.setting-menu .current{background:#254463;color:#e6f3ff;border-color:#5686b5}
+.wx-body{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(247px,29%);gap:9px}
+.map-card,.location-card{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.map-card{padding:0;position:relative;border-color:#344758}
+.atlas{position:relative;flex:1;isolation:isolate;overflow:hidden;background:radial-gradient(ellipse at 48% 50%,#123750,#0b2034 74%);min-height:0}
+.basemap{width:100%;height:100%;position:absolute;inset:0;overflow:visible;pointer-events:none}
+.atlas:after{content:'';position:absolute;inset:0;box-shadow:inset 0 0 35px #0003;pointer-events:none}
+.compass,.map-scale{position:absolute;color:#b2cddb;font-size:11px;text-shadow:0 1px 3px #0a111b}
+.compass{right:13px;top:12px;text-align:center}.compass span{display:block}.map-scale{bottom:7px;left:10px}
+.pin{position:absolute;background:none;border:0;width:28px;height:28px;padding:0;transform:translate(-50%,-50%);border-radius:50%;font-size:12px;z-index:1}
+.pin:before{content:'';background:var(--ink);box-shadow:0 0 0 2px #0d2031,0 0 9px var(--ink);width:8px;height:8px;position:absolute;top:10px;left:10px;border-radius:50%}
+.pin.picked{z-index:3;box-shadow:inset 0 0 0 1px #b1e8ff80;background:#82cfff22}
+.pin.picked:before{background:white;width:10px;height:10px;top:9px;left:9px}
+.pin i{position:absolute;left:50%;top:50%;height:1px;transform-origin:0 50%;background:#9cbcca88;pointer-events:none;z-index:-1}
+.map-label{background:#101d2bf5;position:absolute;transform:translate(14px,14px);display:flex;gap:5px;align-items:center;padding:4px 6px;border:1px solid #52697d;border-radius:7px;white-space:nowrap}
+.map-name{color:#e0edfc}.map-label b{font-size:13px}.arrow{display:inline-block;line-height:1;font-size:16px;font-weight:bold}
+.picked .map-label{border-color:#b6e0ff;background:#245581;box-shadow:0 2px 8px #0004}
+.legend{padding:9px 12px;font-size:12px;justify-content:flex-end;background:#16212d}
+.legend b{margin-right:auto}
+.time-strip{display:flex;padding:6px;gap:5px;background:#151f2a}
+.time-strip button{flex:1;min-width:0;padding:5px 2px;font-size:14px}
+.time-strip small{margin-top:3px}
+.location-card{padding:14px;background:linear-gradient(160deg,#1b2d42,#171a21 56%)}
+.wx-head>div{margin-right:auto}.wx-head strong{font-size:20px}.wx-head small{margin-top:4px}
+.wx-head .sky{width:38px}.detail-temp{font-size:30px;letter-spacing:-1px}
+.wx-description{font-size:13px;color:#c1d9f6;margin:10px 0}
+.detail-stats{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:#ffffff13;border-radius:11px;overflow:hidden;flex-shrink:0}
+.detail-stats>div{padding:9px;background:#121d2b}
+.detail-stats strong{font-size:17px}
+.wx-caption{margin:15px 0 5px;color:#a7bbd3;font-size:12px;font-weight:bold}
+.place-list{flex:1;overflow:auto;min-height:0;scrollbar-width:thin}
+.place{width:100%;padding:10px 8px;font-weight:400;border-bottom:1px solid #ffffff16;border-radius:0;color:white}
+.place.selected{background:#2a405a;border-radius:8px}
+.place .arrow{margin-right:6px}
+.wx-foot{color:#9bb1c7;font-size:12px;margin:0 3px;flex-wrap:wrap;gap:4px}
+.wx-foot a{color:#a8d1f5}
+.map-blank{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:18px;border:1px solid #536671;background:#111c2cee;border-radius:14px;text-align:center}
+.map-blank button{margin:14px auto 0}
+/* Settings */
+.control-room{max-width:1024px;margin:0 auto;padding:8px}
+.control-head{margin:0 0 15px}.controls-grid{display:grid;grid-template-columns:195px minmax(0,1fr);gap:14px}
+.setting-menu{display:flex;flex-direction:column;gap:6px}
+.setting-menu button{display:flex;align-items:center;gap:11px;padding:13px 10px;font-size:15px;text-align:left}
+.setting-menu span{width:25px;font-size:21px;line-height:1;text-align:center;color:#97c6f9}
+.setting-pane,.gate{padding:22px;background:linear-gradient(145deg,#1c2430,#161920 70%)}
+.gate{width:100%;max-width:405px;margin:clamp(0px,7vh,72px) auto 0;border-radius:21px;background:radial-gradient(ellipse at top,#223954,#181e28 54%);padding:26px}
+.gate h2,.gate p{text-align:center}.gate p{margin:8px 0 20px;font-size:14px}
+.gate-icon{margin:0 auto 14px;width:52px;height:52px;background:#244b71;color:#b1dbff;border:1px solid #527fa7;border-radius:17px;padding:10px}
+.setting-pane h2,.gate h2{letter-spacing:-.4px;font-size:22px;margin-bottom:5px}
+.subpane .note{margin:0 0 16px}.control-room .label{display:block}
+.option{border-top:1px solid #343c49;padding:11px 0;font-size:15px}
+.option:last-child{padding-bottom:0}.control-room input{min-height:46px;padding:11px;font-size:15px;border-radius:11px}
+.subpane>.row,.subpane>.btn,.subpane>.error,.subpane>.success{margin-top:14px}
+.subpane>div>.label{margin-top:12px}
+#prefNote{text-align:center;font-size:13px;margin:15px 0 2px;color:#a7bed9}
+#prefNote.success{color:var(--good)}#prefNote.error{color:var(--danger)}
+@media(min-height:710px) and (min-width:950px){
+ .sky-hero .degrees{font-size:50px}.sky-hero .sky{width:64px}.tiny-sky{width:29px}
+ .home-grid .home-weather{padding:15px 18px;gap:6px}.wx-metrics strong{font-size:17px}
+ .home-progress .ring-name{font-size:19px}.home-progress .ring-caption{font-size:15px}
+ .mini-day{font-size:20px}.mini-day span{height:32px;width:32px}
+ .pin{font-size:13px}.map-label{padding:6px 8px}
+}
+@media(max-height:630px),(max-width:950px){
+ .home-grid .home-weather{gap:3px;padding:9px 11px}.sky-hero{gap:5px}.sky{width:43px}.sky-hero .degrees{font-size:36px}
+ .wx-metrics{padding:5px 0}.wx-metrics small{font-size:11px}.wx-metrics strong{font-size:14px}
+ .forecast-strip{min-height:52px;padding:4px 2px}.tiny-sky{width:20px}.forecast-strip small{font-size:11px}.forecast-strip b{font-size:12px}
+ .home-progress .year-progress{padding-top:6px;margin-top:6px}.year-track{margin:7px 4px 3px}
+ .location-card{padding:10px}.detail-stats>div{padding:7px}.wx-caption{margin-top:9px}
+ .control-room{padding:3px}.controls-grid{grid-template-columns:165px minmax(0,1fr);gap:10px}
+ .setting-pane{padding:15px}.option{padding:7px 0;font-size:14px}.segments button{padding:7px 9px}
+ .gate{margin-top:4px;padding:20px}.control-head{margin-bottom:10px}
+}
+@media(max-height:555px) and (min-width:701px){
+ .home-grid{min-height:395px}.home-grid .home-weather{gap:2px;padding:6px 9px}
+ .forecast-strip>div{display:flex;align-items:center;gap:2px;flex-direction:column}.forecast-strip{min-height:32px}
+ .forecast-strip .tiny-sky{display:none}.sky-hero{min-height:43px}
+ .home-progress .ring-caption,.year-ends{display:none}.mini-day span{height:20px;width:20px}
+ .mini-head .btn{min-height:32px}.wx-toolbar h2{font-size:20px}
+}
+@media(max-width:890px){
+ .wx-toolbar h2{font-size:19px}.weather-page{gap:5px}
+ .wx-body{grid-template-columns:minmax(0,1fr) 222px;gap:6px}
+ .wx-head strong{font-size:17px}.wx-head .sky{width:29px}.detail-temp{font-size:26px}
+ .wx-head small,.detail-stats small{font-size:11px}.detail-stats strong{font-size:15px}
+ .home-grid .home-weather{padding:8px}.sky-hero .sky{width:38px}.sky-hero .degrees{font-size:31px}
+ .sky-hero b{font-size:13px}.sky-hero small{font-size:12px}.wx-metrics strong{font-size:13px}
+ .pin{font-size:11px}.map-label{padding:3px 4px;gap:3px}.map-label b{font-size:12px}
+ .segments button{padding:7px 8px;min-width:48px;font-size:13px}
+ .date{font-size:13px}.clock{font-size:32px}
+}
+@media(max-width:700px){
+ .home-grid{height:auto;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:245px 225px auto}
+ .home-grid>.card,.balanced .home-grid>.card{grid-column:span 1}
+ .home-grid>.home-weather,.balanced .home-grid>.home-weather{grid-column:span 2;min-height:219px}
+ .home-progress .year-labels{font-size:11px}.home-grid .mini-head h2{font-size:15px}
+ .controls-grid{display:block}.setting-menu{flex-direction:row;gap:3px;margin-bottom:10px}
+ .setting-menu button{font-size:13px;justify-content:center;flex:1;padding:11px 3px;gap:3px}.setting-menu span{display:none}
+ .weather-page{height:auto}.wx-body{display:flex;flex-direction:column}.map-card{height:465px}
+ .location-card{height:400px}.wx-toolbar h2{display:none}.wx-toolbar{flex-wrap:wrap}
+ .header-left .date{display:none}.wx-foot{font-size:11px}.option{flex-wrap:wrap}
+}
+@media(max-width:540px){
+ .home-grid{display:flex;flex-direction:column}.home-grid>.card{min-height:185px;max-height:310px}
+ .home-grid>.home-progress,.home-grid>.home-mini{height:254px}
+ .setting-menu{display:grid;grid-template-columns:1fr 1fr}.clock{font-size:22px}
+ .topbar,.top-actions{gap:5px}.battery-shell{display:none}.battery{font-size:12px}
+ .map-card{height:400px}.legend{font-size:10px;gap:4px}.year-labels{font-size:12px}
+ .weather-page .segments{flex:1}.weather-page .segments button{flex:1}
+ .gate{padding:14px}.header-left{gap:4px}.mini-day span{height:22px;width:22px}
+}
+.home-weather{cursor:pointer}.city-link span{font-size:14px}
+.time-strip button:disabled{opacity:.4;cursor:default}
+.peak{font-size:12px;padding-top:9px;color:#a6d8ff}
+.wx-description,.peak,.wx-caption,.wx-head{flex-shrink:0}
+@media(max-width:780px){.wx-toolbar h2{display:none}.wx-toolbar{justify-content:space-between}}
+@media(max-width:830px){.option{flex-wrap:wrap}}
+@media(max-height:510px){.weather-page{min-height:373px}.wx-description,.wx-caption{margin:6px 0}.peak{padding-top:5px}}
+@media(max-width:460px){.legend{flex-wrap:wrap;justify-content:space-between}.legend b{width:100%}}
+.time-strip .hour-read{display:flex;gap:4px;align-items:center;justify-content:center;height:18px}
+.hour-read .tiny-sky{width:18px;margin:0}
+.tabicon{line-height:0}
+@media(orientation:portrait) and (min-width:541px) and (max-width:1000px){
+ .weather-page{height:100%;min-height:740px;gap:7px}
+ .wx-body{display:grid;grid-template-columns:1fr;grid-template-rows:minmax(410px,1fr) 255px}
+ .map-card,.location-card{height:auto}
+ .location-card{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:46px 34px minmax(105px,1fr) 29px;column-gap:16px;padding:13px}
+ .location-card>.wx-caption{grid-area:1/2/2/3;margin:0 0 5px}
+ .location-card>.place-list{grid-area:2/2/5/3}
+ .location-card>.wx-head,.location-card>.wx-description,.location-card>.detail-stats,.location-card>.peak{grid-column:1}
+ .location-card>.detail-stats>div{display:flex;flex-direction:column;justify-content:center}
+ .home-grid{height:100%;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:minmax(225px,1fr) minmax(175px,1fr) minmax(210px,.9fr)}
+ .home-grid>.card,.balanced .home-grid>.card{grid-column:span 1}
+ .home-grid>.home-weather,.balanced .home-grid>.home-weather{grid-column:span 2;min-height:210px;padding:12px 20px;display:grid;grid-template-columns:1fr 1.1fr;grid-template-rows:auto 1fr auto auto;column-gap:16px}
+ .home-weather .city-link,.home-weather .stamp{grid-column:1/-1}
+ .home-weather .forecast-strip{grid-area:2/2/4/3;display:grid;grid-template-columns:1fr 1fr;gap:7px}
+ .home-weather .forecast-strip>div{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:6px}
+ .home-weather .forecast-strip small{width:100%}
+ .home-weather .forecast-strip .tiny-sky{margin:0;width:26px}
+ .home-weather .forecast-strip b{font-size:15px}
+ .home-weather .sky-hero:last-of-type{grid-column:1/-1}
+ .home-weather.no-hours .sky-hero,.home-weather.no-hours .wx-metrics,.home-weather .empty{grid-column:1/-1}
+ .home-weather .wx-metrics{padding-top:11px}
+ .home-grid .home-progress .year-labels{font-size:12px}
+}
+@media(orientation:portrait) and (min-width:541px) and (max-width:1000px){
+ .location-card .wx-description{margin:0;align-self:center}
+ .location-card .detail-stats>div{padding:5px 7px}
+ .location-card .detail-stats strong{font-size:15px}
+ .location-card .detail-stats small{font-size:11px}
+ .location-card .wx-head strong{font-size:17px}
+ .location-card .peak{font-size:11px}
+ .header-left .date{display:block;font-size:12px}
+}
+
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><aside class="sidebar" id="tabs"></aside><main class="content" id="content"></main></div><script>
 (function(){
-var tabs=['Home','Calendar','Timeline','Trello','Tracker','AI'];
+var tabs=['Home','Calendar','Timeline','Weather','Trello','Tracker','AI'];
 var tab='Home';
 var data={};
 var settingsUnlocked=false;
 var settingsToken='';
 var unlockTimer;
 function lockSettings(redraw){if(settingsToken)saveJson('/api/settings/lock',{token:settingsToken},function(){});settingsUnlocked=false;settingsToken='';clearTimeout(unlockTimer);if(redraw)render()}
-function opened(r){settingsUnlocked=true;settingsToken=r.token||'';clearTimeout(unlockTimer);unlockTimer=setTimeout(function(){lockSettings(tab==='Settings')},300000);render()}
+function opened(r){if(tab!=='Settings'){saveJson('/api/settings/lock',{token:r.token},function(){});return}settingsUnlocked=true;settingsToken=r.token||'';clearTimeout(unlockTimer);unlockTimer=setTimeout(function(){lockSettings(tab==='Settings')},300000);render()}
 var pinSet=false;
 var content=document.getElementById('content');
 var nav=document.getElementById('tabs');
@@ -442,11 +744,270 @@ function clear(node){while(node.firstChild)node.removeChild(node.firstChild)}
 function card(parent,title,cls){var c=add(parent,'section',undefined,'card '+(cls||'')); if(title)add(c,'h2',title); return c}
 function syncText(){var note=document.getElementById('syncNote');var c=data.calendar||{};var t=data.trello||{};var stamp=t.updated||c.updated||'';note.textContent=stamp?('Updated '+stamp):'';}
 function statusMessage(container,d,type){var s=(d||{}).state;var map={unconfigured:'Not connected yet.',loading:'Checking…',dependency:'Calendar packages are missing.',error:'Could not refresh right now.',stale:'Showing cached information.'};if(map[s])add(container,'p',map[s],'empty');return s==='ok'||s==='stale'}
-function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));var icons={Home:'⌂',Calendar:'▦',Timeline:'◷',Trello:'▤',Tracker:'✓',AI:'✦',Settings:'⚙'};add(b,'span',icons[t],'tabicon');add(b,'span',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;render()}})}
+function symbol(name){
+ var shapes={
+ Home:'<path d="M3 10 12 3l9 7v11h-6v-7H9v7H3Z"/>',
+ Calendar:'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M7 14h2m3 0h2m3 0h1M7 17h2m3 0h2"/>',
+ Weather:'<path d="M6 20a4 4 0 1 1 1-8 6 6 0 0 1 11-1 4.5 4.5 0 0 1 0 9ZM4 9a4 4 0 0 1 7-3M7 2v1M2 4l1 1m-2 4h1m11-5-1 1"/>',
+ Timeline:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
+ Tracker:'<path d="m5 12 5 5 9-11"/><circle cx="12" cy="12" r="10"/>',
+ Trello:'<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 8v8m4-8v4m4-4v6"/>',
+ AI:'<path d="M11 2Q10 11 2 12q8 1 9 10 1-9 9-10-8-1-9-10ZM19 2v5m-2.5-2.5h5"/>',
+ Connections:'<path d="M4 8h16l-5-5m5 13H4l5 5"/>',
+ Display:'<rect x="2" y="4" width="20" height="14" rx="3"/><path d="M12 18v3m-4 0h8"/>',
+ PIN:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
+ Settings:'<path d="m10 2-1 3-2 1-3-.5-2 3.4 2.2 2V13L2 15l2 3.5 3-.5 2 1 1 3h4l1-3 2-1 3 .5 2-3.5-2.2-2v-2L22 9l-2-3.5-3 .5-2-1-1-3Z"/><circle cx="12" cy="12" r="3.5"/>'
+ };
+ return '<svg width="22" height="22" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+shapes[name]+'</svg>'
+}
+
+document.getElementById('settingsBtn').innerHTML=symbol('Settings');
+function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));add(b,'span',undefined,'tabicon').innerHTML=symbol(t);add(b,'span',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;content.scrollTop=0;render()}})}
 var miniMonth=new Date();miniMonth=new Date(miniMonth.getFullYear(),miniMonth.getMonth(),1);
 function todayEntries(d){var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1),today=dateKey(now);return (d.agenda||[]).filter(function(e){if(e.all_day)return e.day===today||(e.start<=today&&e.end&&e.end>today);if(!e.start)return false;var a=new Date(e.start),b=new Date(e.end||e.start);return a<de&&(b>ds||a>=ds)});}
 function eventColor(e,i){var colors=[['#9bc3ff','#294a72'],['#82e4b3','#28513f'],['#ffbc79','#69462b'],['#c7a5ff','#4e3869'],['#ff9299','#67333e'],['#7bd8df','#254f57']];if(e.color&&/^#[0-9a-f]{6}$/i.test(e.color))return [e.color,'#252a34'];return colors[i%colors.length];}
-function renderWeather(w){var d=data.weather||{state:'loading'};if(d.state!=='ok'&&d.state!=='stale'){add(w,'p',d.state==='loading'?'Loading weather…':'Weather unavailable.','empty');return;}var wm=add(w,'div',undefined,'weather-main');add(wm,'div',d.icon||'☁','weather-sun');var info=add(wm,'div');add(info,'div',d.temp==null?'—':Math.round(d.temp)+'°','weather-temp');add(info,'div',d.desc||'Conditions unavailable','weather-desc');var stats=add(w,'div',undefined,'weather-stats');[[d.high==null||d.low==null?'—':Math.round(d.high)+'° / '+Math.round(d.low)+'°','High / Low'],[d.humidity==null?'—':d.humidity+'%','Humidity'],[d.wind==null?'—':Math.round(d.wind)+' km/h','Wind']].forEach(function(v){var item=add(stats,'div',v[0]);add(item,'small',v[1])});add(w,'div','Open-Meteo'+(d.state==='stale'?' · Cached '+(d.updated||''):' · '+(d.updated||'')),'weather-preview');}
+// Preferences stay in this browser. The PIN and all connections stay on the server.
+var defaults={clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show'};
+var pref={}, section='Display';
+try{pref=JSON.parse(localStorage.getItem('fire_display_v7')||'{}')||{}}catch(e){}
+Object.keys(defaults).forEach(function(k){if(typeof pref[k]!=='string')pref[k]=defaults[k]});
+function applyPrefs(){
+ document.body.classList.toggle('still',pref.motion==='off');
+ document.body.classList.toggle('balanced',pref.layout==='even');
+ document.getElementById('battery').style.display=pref.battery==='show'?'':'none';
+}
+function headerTime(d){
+ if(pref.clock==='24')return localTime(d);
+ var opt={hour:'2-digit',minute:'2-digit'};
+ if(pref.clock==='12')opt.hour12=true;
+ return d.toLocaleTimeString([],opt);
+}
+function button(parent,label,cls,run){
+ var b=add(parent,'button',label,cls);b.type='button';b.onclick=run;return b
+}
+function segments(parent,options,value,action,label){
+ var group=add(parent,'div',undefined,'segments');
+ group.setAttribute('role','group');group.setAttribute('aria-label',label);
+ options.forEach(function(pair){
+   var b=button(group,pair[1],value===pair[0]?'chosen':'',function(){
+     for(var i=0;i<group.children.length;i++){
+       var s=group.children[i];s.className=s===b?'chosen':'';s.setAttribute('aria-pressed',s===b?'true':'false')
+     }
+     action(pair[0])
+   });b.setAttribute('aria-pressed',value===pair[0]?'true':'false')
+ });return group
+}
+var scales=[['500','500 km'],['5000','5,000 km']],layers=[['rain','Rain'],['chance','Precip. %'],['wind','Wind'],['temp','Temp']];
+var radius=pref.radius,layer=pref.layer,hour=0,city='Muscat',batches={},pending={},requestAt={},mapStatus={};
+var units={chance:'%',rain:'mm',temp:'°',wind:'km/h'};
+function temperature(v){return v==null?'—':Math.round(pref.temp==='F'?v*1.8+32:v)+'°'}
+function speed(v){return v==null?'—':String(Math.round(v*(pref.wind==='mph'?0.621371:pref.wind==='m/s'?1/3.6:1)))}
+function percent(v){return v==null?'—':Math.round(v)+'%'}
+function amount(v){return v==null?'—':v>0&&v<0.1?'<0.1':String(Math.round(v*10)/10)}
+function windFrom(v){return v==null?'':['N','NE','E','SE','S','SW','W','NW'][Math.round(v/45)%8]}
+function condition(d){
+ var c=d.code;
+ if(c==null)return ['Unknown','cloud'];
+ if(c===0)return ['Clear',d.day?'sun':'moon'];
+ if(c===1||c===2)return [c===1?'Mostly clear':'Partly cloudy',d.day?'part':'night'];
+ if(c===3)return ['Overcast','cloud'];
+ if(c===45||c===48)return ['Fog','fog'];
+ if(c>=95)return ['Thunderstorms','storm'];
+ if((c>=71&&c<=77)||c===85||c===86)return ['Snow','snow'];
+ return [c<60?'Drizzle':c>=80?'Showers':'Rain','rain']
+}
+function sky(parent,d,cls){
+ var state=condition(d),kind=state[1],wrap=add(parent,'span',undefined,cls||'sky');
+ var sun='<g stroke="#ffd17c" stroke-width="3" stroke-linecap="round"><path d="M32 4v6m0 44v6M4 32h6m44 0h6M12 12l4 4m32 32 4 4M12 52l4-4m32-32 4-4"/><circle fill="#ffc26b" cx="32" cy="32" r="15"/></g>';
+ var moon='<path d="M40 6a25 25 0 1 0 17 37A24 24 0 0 1 40 6" fill="#ffe4a0"/><path d="M50 8v14m-7-7h14" stroke="#fff3bc" stroke-width="3" stroke-linecap="round"/>';
+ var cloud='<path fill="#c9e6ff" d="M15 49a12 12 0 0 1-1-24 17 17 0 0 1 33-1A12.5 12.5 0 0 1 49 49Z"/><path fill="#94bfe9" d="M7 46q19 0 26-12 9-15 23-7 13 12-4 22H16q-7 0-9-3"/>';
+ var extra={rain:'<path d="M19 49l-4 9m18-9-4 9m18-9-4 9" stroke="#64d6ff" stroke-width="4" stroke-linecap="round"/>',storm:'<path fill="#ffcf70" d="M30 34 20 51h11l-3 12 16-20H34l5-9Z"/>',fog:'<path d="M8 49h42M16 57h38" stroke="#bce2fc" stroke-width="4" stroke-linecap="round"/>',snow:'<g fill="#e1f6ff"><circle cx="17" cy="54" r="3"/><circle cx="32" cy="54" r="3"/><circle cx="47" cy="54" r="3"/></g>'};
+ var art=kind==='sun'?sun:kind==='moon'?moon:kind==='part'||kind==='night'?'<g transform="translate(20 0) scale(.67)">'+(kind==='part'?sun:moon)+'</g><g transform="translate(0 11) scale(.88)">'+cloud+'</g>':extra[kind]?'<g transform="translate(0 -6)">'+cloud+'</g>'+extra[kind]:cloud;
+ wrap.innerHTML='<svg aria-hidden="true" viewBox="0 0 64 64">'+art+'</svg>';wrap.title=state[0]
+}
+function metric(p,name,value){var a=add(p,'div');add(a,'small',name);add(a,'strong',value);return a}
+function forecastStrip(parent,d,count){
+ var strip=add(parent,'div',undefined,'forecast-strip');
+ d.hours.slice(0,count).forEach(function(h){
+   var a=add(strip,'div');add(a,'small',h.time.slice(11,16));sky(a,h,'tiny-sky');add(a,'b',temperature(h.temp))
+ })
+}
+function renderWeather(w){
+ var d=data.weather||{state:'loading'};
+ var go=button(w,'Muscat','city-link',function(){tab='Weather';city='Muscat';hour=0;render()});
+ add(go,'span','Weather  ›');go.setAttribute('aria-label','Open Muscat weather map');w.onclick=function(e){if(!go.contains(e.target))go.click()};
+ if(!d.hours){add(w,'div',d.state==='loading'?'Checking the forecast…':'Weather unavailable. Tap Refresh to retry.','empty');return}
+ var hero=add(w,'div',undefined,'sky-hero');
+ sky(hero,d);add(hero,'strong',temperature(d.temp),'degrees');
+ var details=add(hero,'div');add(details,'b',condition(d)[0]);add(details,'small','↑ '+temperature(d.high)+'   ↓ '+temperature(d.low));
+ var grid=add(w,'div',undefined,'wx-metrics');
+ metric(grid,'Humidity',percent(d.humidity));metric(grid,'Wind',speed(d.wind)+' '+pref.wind);
+ metric(grid,'Precip. by '+d.hours[0].time.slice(11,16),percent(d.hours[0].chance));
+ if(pref.hours==='show')forecastStrip(w,d,4);else w.classList.add('no-hours');
+ add(w,'div',(d.state==='stale'?'Cached · '+(d.updated||''):'Open-Meteo · '+d.time.slice(11,16)+' GST'),d.state==='stale'?'stamp cached':'stamp')
+}
+function loadMap(force){
+ var r=radius,now=Date.now();
+ if(pending[r]||(!force&&requestAt[r]&&now-requestAt[r]<(mapStatus[r]==='ok'?300000:60000)))return;
+ requestAt[r]=now;pending[r]=true;
+ var xhr=new XMLHttpRequest();xhr.open('GET','/api/weather/'+r+(force?'?refresh=1':''));xhr.timeout=18000;
+ function finish(resp){
+   pending[r]=false;
+   if(resp&&resp.points&&resp.points.length){batches[r]=resp;mapStatus[r]=resp.state}
+   else mapStatus[r]='error';
+   if(tab==='Weather'&&radius===r)renderQuiet()
+ }
+ xhr.onload=function(){var d;try{d=JSON.parse(xhr.responseText)}catch(e){}finish(d)};
+ xhr.onerror=xhr.ontimeout=function(){finish(null)};xhr.send()
+}
+function frame(p){return hour===0?p:p.hours[hour-1]}
+function ink(d){
+ var v=d[layer];
+ if(v==null)return '#94a6b5';
+ if(layer==='chance')return v>=60?'#d3a2ff':v>=20?'#65d4ff':'#aabeca';
+ if(layer==='wind')return v>=40?'#ff9d8e':v>=20?'#ffce77':'#7ce3c2';
+ if(layer==='temp')return v>=35?'#ff977e':v>=23?'#ffcf83':'#87d7ff';
+ return v>=2?'#d3a2ff':v>0?'#65d4ff':'#aabeca'
+}
+function reading(d){return layer==='chance'?percent(d.chance):layer==='temp'?temperature(d.temp):layer==='wind'?speed(d.wind):amount(d.rain)}
+function paintValue(p,d){
+ if(layer==='wind'&&d.direction!=null&&d.wind>0){
+   var a=add(p,'span','↑','arrow');a.style.transform='rotate('+(d.direction+180)+'deg)';a.title='From '+windFrom(d.direction)
+ }
+ add(p,'b',reading(d));p.style.color=ink(d)
+}
+function chooseCity(p){city=p.name;renderQuiet()}
+function renderMap(parent,points){
+ var area=add(parent,'div',undefined,'atlas');
+ var paths=geography[radius];
+ area.innerHTML='<svg class="basemap" preserveAspectRatio="xMidYMid meet" viewBox="-552 -552 1104 1104" aria-hidden="true">'+
+ '<path fill="#263c49" fill-rule="evenodd" stroke="#4c7081" stroke-width="1.8" d="'+paths[0]+'"/><path fill="none" stroke="#55717d" stroke-width="1.6" d="'+paths[1]+'"/>'+
+ '<g fill="none" stroke="#74d9ea"><circle r="500" stroke-width="2.4" stroke-opacity=".62"/><circle r="250" stroke-width="2" stroke-opacity=".42" stroke-dasharray="8 10"/><path d="M0 -500V500M-500 0H500" stroke-width="1.5" opacity=".32" stroke-dasharray="5 9"/></g></svg>';
+ var compass=add(area,'div','N','compass');add(compass,'span','▲');
+ add(area,'div',radius==='500'?'250 / 500 km':'2,500 / 5,000 km','map-scale');
+ var ordered=points.slice().sort(function(a,b){return (a.name===city?-1:b.name===city?1:a.km-b.km)});
+ var markers=ordered.map(function(p){
+   var d=frame(p), picked=p.name===city;
+   var pin=button(area,undefined,'pin'+(picked?' picked':''),function(){chooseCity(p)});
+   pin.setAttribute('aria-label',p.name+' '+reading(d)+' '+(layer==='chance'?'':layer==='temp'?pref.temp:units[layer]));pin.setAttribute('aria-pressed',String(picked));
+   pin.style.setProperty('--ink',ink(d));
+   var line=add(pin,'i'),label=add(pin,'span',undefined,'map-label');
+   add(label,'span',p.name,'map-name');paintValue(label,d);
+   return {p:p,pin:pin,label:label,line:line}
+ });
+ // Fit labels around their projected city dots without moving the dots.
+ function arrange(){
+   if(!area.parentNode||!document.body.contains(area))return;
+   var w=area.clientWidth,h=area.clientHeight,scale=Math.min(w,h)/2.208/Number(radius);
+   var boxes=[],dots=markers.map(function(m){return [w/2+scale*m.p.x,h/2+scale*m.p.y]});
+   markers.forEach(function(m,i){
+     var x=dots[i][0],y=dots[i][1],dx,dy,hit,l,t;
+     m.pin.style.left=x+'px';m.pin.style.top=y+'px';
+     var width=m.label.offsetWidth,height=m.label.offsetHeight;
+     var side=x>w/2?1:-1;
+     var tests=[[side,0],[-side,0],[0,-1],[0,1],[side,-1],[side,1],[-side,-1],[-side,1]];
+     for(var j=0;j<24;j++){
+       var v=tests[j%8],pad=8+Math.floor(j/8)*18;
+       dx=v[0]*(width/2+pad);dy=v[1]*(height/2+pad);
+       l=x+dx-width/2;t=y+dy-height/2;
+       hit=l<3||t<3||l+width>w-3||t+height>h-3||(l<76&&t+height>h-20)||
+          boxes.some(function(b){return l<b[2]+3&&l+width>b[0]-3&&t<b[3]+3&&t+height>b[1]-3})||
+          dots.some(function(b){return b[0]>l-6&&b[0]<l+width+6&&b[1]>t-6&&b[1]<t+height+6});
+       if(!hit&&j>=8&&i>0){
+         hit=boxes.some(function(b){for(var step=1;step<8;step++){var mx=x+dx*step/8,my=y+dy*step/8;if(mx>b[0]&&mx<b[2]&&my>b[1]&&my<b[3])return true}return false})
+       }
+       if(!hit)break
+     }
+     m.label.style.visibility=m.line.style.visibility=hit?'hidden':'visible';
+     if(!hit){
+       boxes.push([l,t,l+width,t+height]);
+       m.label.style.left=(l-x)+'px';m.label.style.top=(t-y)+'px';
+       m.line.style.width=Math.sqrt(dx*dx+dy*dy)+'px';m.line.style.transform='rotate('+Math.atan2(dy,dx)+'rad)'
+     }
+   })
+ }
+ requestAnimationFrame(arrange);relayout=arrange
+}
+var relayout;
+window.addEventListener('resize',function(){if(tab==='Weather'&&relayout)requestAnimationFrame(relayout)});
+function renderDetail(side,p,points){
+ var d=frame(p),head=add(side,'div',undefined,'wx-head');
+ var name=add(head,'div');add(name,'strong',p.name);
+ add(name,'small',p.km?p.km.toLocaleString('en-US')+' km from Muscat':'Map centre');
+ sky(head,d);add(head,'b',temperature(d.temp),'detail-temp');
+ var conditionText=condition(d)[0]+' · '+percent(d.humidity)+' humidity';
+ add(side,'div',conditionText,'wx-description');
+ var stats=add(side,'div',undefined,'detail-stats');
+ metric(stats,'Rain · '+(hour?'1 h':p.interval+' min'),amount(d.rain)+' mm');
+ metric(stats,hour?'Precip. chance':'Precip. by '+p.hours[0].time.slice(11,16),percent(hour?d.chance:p.hours[0].chance));
+ metric(stats,'Wind '+windFrom(d.direction),speed(d.wind)+' '+pref.wind);
+ metric(stats,'Gusts',speed(d.gust)+' '+pref.wind);
+ var chances=p.hours.filter(function(h){return h.chance!=null});
+ if(chances.length){
+   var peak=chances.reduce(function(a,b){return b.chance>a.chance?b:a});
+   add(side,'div','12 h peak precip. '+percent(peak.chance)+(peak.chance?' at '+peak.time.slice(11,16):''),'peak')
+ }
+ var sorted=points.slice().sort(function(a,b){
+   var av=frame(a)[layer],bv=frame(b)[layer];
+   return (bv==null?-Infinity:bv)-(av==null?-Infinity:av)||a.km-b.km
+ });
+ var cap=add(side,'div','Locations · '+points.length,'wx-caption');
+ add(cap,'span',layer==='temp'?'°'+pref.temp:units[layer]);
+ var list=add(side,'div',undefined,'place-list');
+ sorted.forEach(function(place){
+   var b=button(list,undefined,'place'+(place.name===city?' selected':''),function(){chooseCity(place)});
+   add(b,'span',place.name);var num=add(b,'span');paintValue(num,frame(place))
+ })
+}
+function renderAtlas(){
+ if(layer==='chance'&&!hour)hour=1;
+ loadMap(false);units.wind=pref.wind;
+ var page=add(content,'section',undefined,'weather-page');
+ var bar=add(page,'div',undefined,'wx-toolbar');
+ add(bar,'h2','Weather');
+ segments(bar,layers,layer,function(k){layer=k;renderQuiet()},'Weather layer');
+ segments(bar,scales,radius,function(k){radius=k;city='Muscat';render()},'Radius around Muscat');
+ var body=add(page,'div',undefined,'wx-body'),left=card(body,null,'map-card'),side=card(body,null,'location-card');
+ var batch=batches[radius],points=batch?batch.points:[],main=points[0],state=mapStatus[radius];
+ if(!points.length){
+   renderMap(left,[]);
+   var blank=add(left,'div',undefined,'map-blank');
+   add(blank,'b',pending[radius]?'Loading regional forecasts…':'Regional weather unavailable');
+   if(!pending[radius])button(blank,'Try again','btn small',function(){loadMap(true);render()});
+   var home=data.weather;if(home&&home.hours){if(home.state==='stale')add(side,'div','Cached · '+home.updated,'stamp cached');renderDetail(side,home,[home])}else add(side,'p','Waiting for Muscat weather…','note')
+ }else{
+   var selected=points.filter(function(p){return p.name===city})[0]||main;
+   var legend=add(left,'div',undefined,'legend');
+   var unit=layer==='chance'?'Precipitation · 1 h':layer==='rain'?'Rain · mm / '+(hour?'1 h':main.interval+' min'):layer==='wind'?'Wind · '+pref.wind:'Temperature · °'+pref.temp;
+   add(legend,'b',unit);
+   var keys=layer==='chance'?[[0,'<20%'],[20,'20%+'],[60,'60%+']]:layer==='rain'?[[0,'Dry'],[1,'<2'],[2,'2+']]:layer==='wind'?[[0,'<'+speed(20)],[20,speed(20)+'+'],[40,speed(40)+'+']]:[[12,'<'+temperature(23)],[23,temperature(23)+'+'],[35,temperature(35)+'+']];
+   keys.forEach(function(k){var row={};row[layer]=k[0];add(legend,'span','● '+k[1]).style.color=ink(row)});
+   renderMap(left,points);
+   var hours=add(left,'div',undefined,'time-strip');
+   [0,1,3,6,12].forEach(function(n){
+     var h=n?main.hours[n-1]:main;
+     var b=button(hours,undefined,n===hour?'chosen':'',function(){hour=n;renderQuiet()});
+     b.disabled=layer==='chance'&&!n;
+     add(b,'b',n?h.time.slice(11,16):state==='ok'?'Now':'Cached');
+     if(n){
+       var target=selected.hours[n-1],read=add(b,'small',undefined,'hour-read');
+       sky(read,target,'tiny-sky');add(read,'span',temperature(target.temp))
+     }else add(b,'small',h.time.slice(11,16));
+     b.setAttribute('aria-pressed',String(n===hour))
+   });
+   renderDetail(side,selected,points)
+ }
+ var foot=add(page,'div',undefined,'wx-foot');
+ var status=pending[radius]?'Updating…':batch?(state==='ok'?'':'Cached · ')+batch.updated+' GST':'Offline';
+ add(foot,'span',status,state!=='ok'?'cached':'');
+ if(main&&hour)add(foot,'span',(frame(main).time.slice(0,10)===main.time.slice(0,10)?'Forecast':'Next day')+' · '+frame(main).time.slice(11,16)+' GST');
+ var credit=add(foot,'span','City forecasts · ');
+ var link=add(credit,'a','Open-Meteo');link.href='https://open-meteo.com/';link.target='_blank';link.rel='noopener noreferrer';
+ add(credit,'span',' · Natural Earth')
+}
+
+// Simplified Natural Earth 1:50m outlines, projected and clipped offline.
+var geography={"500": ["M-522,-83 -509,-86 -503,-96 -506,-100 -514,-93 -529,-88ZM33,375 38,369 44,352 56,342 49,323 39,344 24,362 24,376ZM-589,-89 -583,-94 -585,-99 -590,-97ZM-220,-372 -211,-375 -218,-381 -232,-379 -248,-371 -263,-376 -264,-374 -261,-366 -263,-361 -305,-343 -310,-345 -308,-337 -297,-336 -285,-340 -272,-347 -255,-352 -250,-352 -244,-348 -230,-359ZM-455,-72 -464,-82 -479,-77 -484,-73 -468,-68 -465,-70 -455,-69ZM-780,-277 -779,-304 -783,-312 -780,-317 -792,-316 -794,-312 -791,-297 -794,-287 -784,-269ZM-996,-725 -990,-708 -986,-707 -980,-709 -973,-716 -972,-725ZM-430,724 -356,725 -345,712 -333,694 -331,687 -332,680 -337,673 -335,664 -311,636 -296,632 -227,625 -215,622 -197,602 -185,555 -167,537 -153,529 -130,521 -103,516 -77,515 -63,508 -73,435 -64,404 -57,372 -32,336 -25,334 -17,333 -21,352 -15,355 -6,356 7,354 29,309 50,275 68,256 93,239 99,232 114,201 128,182 131,170 143,152 147,129 145,119 116,112 105,103 92,88 80,69 63,51 59,39 51,28 43,21 37,8 17,-6 -9,-4 -29,-14 -81,-24 -121,-38 -152,-63 -166,-84 -179,-99 -194,-127 -205,-160 -205,-222 -212,-231 -211,-237 -204,-248 -199,-282 -197,-306 -199,-308 -202,-309 -210,-296 -221,-295 -224,-293 -233,-276 -239,-261 -247,-247 -290,-215 -310,-194 -312,-187 -334,-165 -370,-141 -379,-130 -387,-113 -392,-110 -400,-91 -407,-82 -458,-61 -516,-66 -546,-72 -584,-75 -625,-59 -639,-57 -661,-59 -667,-62 -672,-70 -673,-90 -684,-90 -689,-100 -693,-94 -697,-94 -719,-101 -712,-116 -707,-122 -707,-127 -715,-126 -722,-131 -705,-137 -688,-170 -685,-179 -685,-190 -695,-232 -685,-260 -687,-274 -702,-287 -713,-303 -729,-296 -740,-286 -756,-245 -768,-227 -769,-222 -768,-197 -763,-165 -767,-154 -790,-189 -794,-213 -799,-227 -815,-244 -819,-250 -832,-289 -836,-306 -834,-307 -824,-304 -817,-327 -819,-337 -834,-352 -835,-369 -833,-371 -821,-366 -836,-386 -862,-402 -878,-425 -891,-429 -911,-459 -905,-465 -936,-482 -946,-493 -942,-502 -944,-512 -959,-540 -969,-576 -978,-597 -982,-612 -995,-637 -1005,-680 -1009,-684 -1024,-683 -1036,-687 -1035,-690 -1010,-710 -994,-704 -1001,-725 -1175,-725 -1175,725 -452,725ZM-792,-725 -776,-701 -762,-685 -752,-670 -751,-661 -754,-647 -752,-640 -740,-636 -733,-629 -733,-623 -737,-614 -735,-608 -721,-597 -717,-591 -715,-567 -699,-533 -700,-523 -677,-498 -671,-492 -663,-490 -646,-489 -628,-486 -612,-473 -585,-461 -573,-446 -570,-435 -565,-427 -537,-406 -491,-382 -487,-371 -467,-357 -456,-354 -431,-356 -414,-352 -387,-339 -375,-330 -363,-329 -350,-334 -323,-352 -309,-359 -297,-357 -287,-363 -280,-375 -274,-379 -245,-386 -227,-397 -203,-403 -167,-394 -158,-390 -149,-379 -136,-358 -133,-344 -130,-310 -121,-286 -120,-273 -108,-245 -68,-238 -62,-230 -47,-234 -39,-228 -21,-223 12,-223 39,-219 64,-203 82,-205 105,-211 121,-202 141,-202 149,-198 162,-200 200,-193 211,-207 219,-204 222,-195 227,-190 302,-171 314,-182 336,-176 352,-176 370,-179 381,-187 393,-177 401,-179 406,-185 419,-191 428,-193 463,-189 479,-193 511,-190 511,-199 517,-206 533,-210 555,-206 560,-207 567,-213 574,-210 577,-206 617,-197 629,-191 640,-206 668,-207 703,-216 730,-215 750,-224 785,-230 809,-230 797,-236 775,-233 777,-240 783,-244 793,-246 804,-244 815,-234 819,-223 833,-207 835,-194 834,-173 836,-166 877,-161 884,-157 899,-115 902,-93 908,-84 920,-77 924,-68 930,-62 938,-67 941,-55 956,-58 960,-67 970,-59 975,-59 978,-62 987,-52 991,-64 1000,-35 1011,-38 1019,-49 1026,-54 1053,-68 1022,-40 1019,-34 1045,7 1064,21 1108,41 1153,47 1160,45 1175,33 1175,-725ZM1171,80 1162,80 1155,87 1144,87 1117,103 1108,98 1101,90 1093,88 1086,94 1086,105 1090,115 1111,137 1132,152 1175,190 1175,78ZM-399,-100 -406,-108 -412,-104 -410,-101 -403,-99 -400,-98Z", "M-331,95 -328,58 -295,-18 -293,-28 -294,-36 -299,-42 -291,-48 -276,-51 -267,-50 -246,-55 -245,-58 -252,-72 -265,-73 -269,-75 -264,-87 -267,-103 -263,-119 -264,-145 -261,-149 -251,-156 -243,-154 -241,-149 -242,-145 -246,-143 -237,-130 -233,-131 -216,-144 -207,-155 -204,-156M-722,-131 -740,-128 -752,-129 -763,-142 -767,-154M-1154,-664 -1129,-690 -1113,-710 -1105,-725M-974,-587 -1049,-592 -1057,-603 -1061,-627 -1068,-644 -1154,-664M-1175,684 -1167,679 -1150,643 -1083,568 -988,527 -972,523 -677,497M-677,497 -604,688 -597,692 -584,725M-331,95 -285,174 -359,396 -677,497M-331,95 -339,104 -599,61 -692,-71 -694,-77 -693,-94M-1154,-664 -1175,-662M320,-183 327,-238 326,-244 335,-255 339,-291 342,-297 367,-308 370,-314 382,-313 383,-321 388,-328 401,-336 420,-340 435,-347 466,-346 472,-348 474,-369 480,-374 478,-387 479,-396 485,-402 484,-405 479,-411 470,-415 446,-411 431,-414 430,-426 434,-441 425,-497 426,-524 407,-523 394,-537 386,-542 354,-550 340,-556 314,-582 284,-634 282,-646 235,-699M235,-699 256,-725M235,-699 395,-653 500,-667 552,-657 559,-665 580,-675 592,-678 648,-680 750,-717 759,-725M-233,-277 -224,-275 -227,-235 -223,-230 -217,-228 -212,-231M-219,-192 -221,-182 -218,-182 -214,-185 -213,-189 -214,-192M1175,-544 1162,-534 1153,-524 1133,-480 1103,-444 1101,-438 1097,-402 1101,-395 1125,-384 1143,-381 1158,-381 1167,-374 1168,-342 1164,-325 1165,-316 1168,-307 1175,-299M1175,-115 1168,-112 1146,-111 1129,-120 1085,-117 1062,-118 1055,-114 1050,-119 1045,-113 1047,-80 1012,-76 1003,-72 991,-64"], "5000": ["M976,226 972,225 970,214 968,211 968,209 966,209 963,214 962,233 961,232 959,239 962,244 959,249 957,264 959,284 957,301 949,326 945,330 940,333 931,330 929,324 920,323 914,317 906,314 904,315 903,312 898,312 889,305 895,287 894,278 898,274 900,274 905,257 900,255 898,263 896,263 895,260 891,262 894,255 884,264 880,262 877,264 863,264 860,260 857,263 853,260 851,262 848,260 847,263 850,264 854,263 857,265 857,272 854,275 852,274 843,279 841,276 837,285 834,284 834,287 829,293 830,298 825,303 820,317 823,319 822,320 825,322 823,323 823,327 818,325 818,329 816,325 811,325 805,335 806,326 798,318 791,316 788,323 786,321 784,324 782,321 781,329 780,331 779,329 777,331 777,327 776,330 772,335 774,340 770,339 768,342 770,345 766,344 763,348 764,355 765,353 762,359 766,360 758,360 756,362 754,360 752,365 756,370 755,373 752,372 752,379 745,365 736,380 737,390 731,397 720,414 704,423 698,424 678,437 670,438 646,457 638,467 639,458 637,460 633,470 632,480 627,494 633,512 632,518 629,518 628,515 627,516 627,512 625,510 627,521 624,522 623,516 622,518 621,518 627,532 627,542 632,555 630,574 634,592 627,612 623,616 620,614 618,625 623,626 626,631 631,633 645,634 665,623 671,617 688,614 695,615 695,616 710,614 722,601 743,589 758,587 778,577 803,572 813,579 819,578 823,581 827,581 832,586 829,593 829,596 833,597 835,608 834,617 832,616 831,618 834,623 836,622 837,624 838,619 847,608 858,601 870,584 869,592 866,600 858,610 852,622 849,622 845,627 854,626 864,609 864,623 856,633 860,633 869,629 868,633 865,632 868,645 862,660 864,671 868,674 870,679 874,677 880,679 888,687 904,677 902,676 909,672 909,675 903,679 904,682 912,678 908,683 911,686 911,690 913,689 913,694 916,689 915,690 915,687 922,686 938,673 955,671 962,667 978,636 991,620 1007,593 1027,570 1038,551 1062,496 1063,467 1069,443 1066,422 1063,419 1061,411 1055,406 1052,401 1053,382 1051,385 1047,379 1045,386 1043,384 1042,385 1041,370 1034,354 1037,351 1036,348 1025,342 1022,337 1019,338 1011,333 1011,326 1008,322 1009,310 1007,299 1006,299 1002,292 1001,267 991,258 986,264 983,263 979,236 975,232ZM781,106 778,105 781,99 778,92 779,87 776,93 775,104 778,107 782,122 787,126 792,127 785,120 783,113 783,110 794,110 786,106 789,98 788,92 783,97ZM11,-635 15,-638 13,-641 9,-637ZM-2,-629 2,-631 -3,-633ZM-264,-682 -259,-685 -263,-687 -263,-691 -269,-690 -268,-684ZM1154,83 1153,88 1156,93 1167,88 1166,85 1161,82 1156,85ZM644,55 654,38 655,28 663,17 658,7 658,19 644,50ZM690,-12 680,-11 683,-9 686,7 693,-2 695,-9 694,-13 692,-10ZM703,19 705,16 701,9 701,-5 697,-6 695,-3 697,7 693,13 696,17ZM709,-17 706,-18 709,-11 712,-13 714,-11 716,-3 719,-3 717,-7 720,-5 720,-7 716,-12 714,-18 712,-19ZM710,-36 701,-31 702,-29 711,-25 712,-21 716,-18 722,-19 717,-25 715,-33ZM666,-27 658,-23 672,-12 673,-19 671,-25ZM1105,61 1103,57 1098,55 1093,48 1088,47 1090,56 1096,60 1099,66 1103,66ZM1067,49 1067,39 1065,36 1052,28 1036,25 1036,29 1040,28 1056,32 1062,39 1064,47ZM917,192 923,177 920,174 913,180 909,194ZM811,149 794,156 791,162 792,166 794,160 799,163 802,158 809,158 813,155 825,158 825,154 821,149ZM780,165 771,169 773,174 779,176 785,171 784,167ZM742,257 744,252 743,249 737,258 733,257 727,261 717,259 709,264 708,268 710,269 722,267ZM711,276 702,279 699,282 707,283 717,287 721,283ZM690,267 688,265 684,267 685,269 690,271 687,274 682,271 678,271 674,275 674,281 677,281 692,272 693,274 700,269 698,265 696,267 694,266ZM672,280 673,272 669,272 663,281ZM661,276 655,273 647,277 654,280 655,284ZM549,227 542,217 540,220 539,218 537,219 534,225 542,225 545,233 553,234 554,227ZM-214,-430 -219,-431 -219,-427 -221,-425 -211,-427ZM-90,-633 -94,-633 -95,-626 -100,-623 -95,-622 -97,-619 -88,-621 -91,-625 -89,-627 -91,-629ZM8,-637 3,-637 2,-633 6,-632ZM-23,-638 -24,-637 -29,-637 -27,-634 -23,-637 -21,-636ZM-17,-638 -20,-634 -26,-633 -25,-631 -23,-630 -21,-632 -14,-636ZM-36,-509 -41,-513 -44,-510 -44,-505 -39,-505ZM9,-515 3,-521 0,-520 5,-513 9,-513ZM43,-553 48,-555 45,-558 42,-556ZM77,-641 77,-644 71,-643 73,-641ZM168,-625 163,-624 164,-621 169,-621ZM219,-691 215,-694 214,-692ZM-307,-177 -311,-179 -313,-178 -313,-175 -306,-172 -304,-168 -292,-166 -289,-169 -295,-168 -294,-171 -306,-174ZM-301,-217 -306,-217 -295,-203 -296,-211ZM-217,-155 -225,-154 -231,-155 -232,-153 -237,-153 -237,-150 -232,-146 -222,-149 -222,-152ZM-238,-431 -241,-432 -245,-430 -249,-424 -242,-427ZM-298,-420 -285,-431 -287,-433 -292,-430 -291,-433 -297,-433ZM-299,-432 -304,-434 -306,-430 -302,-427ZM-456,-297 -454,-299 -463,-298 -459,-292 -454,-294ZM1054,47 1051,47 1054,59 1051,62 1048,73 1040,79 1038,71 1037,82 1021,90 1022,95 1031,96 1033,94 1037,96 1046,90 1053,79 1055,71 1060,66 1058,60 1061,53 1060,44 1056,44ZM793,238 789,238 769,249 753,267 753,277 756,277 762,272 772,257 784,248ZM890,725 883,720 880,725ZM78,-656 70,-658 68,-652 70,-652 70,-646 76,-645 81,-651ZM83,-650 78,-647 79,-639 86,-637 97,-640 92,-644 90,-650 85,-650 86,-647ZM103,-644 98,-649 99,-648 97,-648 104,-632 112,-643 111,-645 103,-649ZM197,-699 187,-697 188,-694 197,-688 205,-688 208,-690 204,-693 207,-694 206,-700 209,-700 207,-703 197,-703 197,-705 205,-703 207,-706 201,-711 190,-703ZM221,-696 220,-693 226,-686 225,-690 231,-697 226,-698ZM208,-725 207,-719 204,-719 204,-714 201,-714 206,-712 213,-719 212,-724ZM734,1 725,-1 728,8 725,10 725,12 722,12 722,18 718,19 718,25 714,29 713,24 708,22 705,32 698,38 699,52 701,51 703,38 706,40 708,37 712,39 712,34 714,33 721,36 720,43 725,51 734,52 736,48 738,54 740,52 740,44 736,39 737,30 738,29 745,40 744,33 746,26 741,14 739,11 736,10 737,5ZM641,-90 637,-86 639,-75 646,-56 644,-54 640,-55 649,-39 654,-36 656,-37 654,-42 658,-41 657,-33 659,-29 661,-31 667,-30 670,-36 681,-31 677,-39 678,-40 686,-37 689,-32 696,-34 696,-31 699,-30 697,-36 693,-36 689,-41 690,-45 685,-45 684,-40 680,-45 677,-45 673,-41 674,-38 669,-39 660,-51 659,-60 663,-66 662,-79 656,-84 653,-94 650,-90ZM846,101 839,99 833,101 823,113 821,123 832,120 834,126 838,128 855,118 854,127 848,127 844,134 838,135 835,138 845,141 849,152 854,147 854,139 857,132 856,139 860,143 870,140 868,143 875,146 884,144 899,143 909,147 909,151 912,149 911,152 913,152 915,159 920,165 918,167 921,169 924,168 920,171 924,175 924,186 927,180 928,183 934,179 936,175 935,180 950,191 962,185 967,185 974,176 974,172 970,169 963,171 960,169 964,170 975,162 974,159 979,156 974,150 980,152 984,147 988,146 990,148 1002,147 1010,158 1014,158 1015,164 1025,171 1047,166 1050,168 1054,168 1057,164 1055,161 1059,157 1048,159 1046,156 1049,152 1040,153 1039,146 1032,149 1025,136 1013,129 1009,121 1018,113 1017,107 1014,105 992,105 991,95 985,90 982,91 974,87 969,89 962,86 951,88 935,87 930,89 928,87 919,91 896,88 889,98 889,102 882,108 875,128 871,130 868,129 867,125 866,126 864,121 863,126 858,120 856,112 857,106 853,99ZM745,126 751,109 749,107 737,124 726,128 722,128 712,130 706,129 702,137 698,137 694,153 697,163 695,161 694,165 694,179 692,187 689,191 691,200 693,201 698,199 701,206 699,224 702,227 712,224 710,218 709,198 706,189 710,184 714,183 714,194 723,199 724,208 729,208 729,203 738,199 737,194 735,195 729,190 730,184 729,181 716,171 719,170 725,163 731,151 737,151 737,147 733,146 721,155 716,156 713,164 707,166 698,156 700,144 702,142 729,132 732,133 738,132ZM568,270 560,268 558,271 549,271 546,278 541,284 551,283 555,284 555,288 572,289 587,285 613,287 627,285 633,282 649,284 646,280 646,272 642,271 630,274 627,274 624,266 608,267 604,265 600,272 581,275 575,269ZM427,160 417,158 412,159 412,162 418,169 428,177 435,178 443,185 445,191 455,195 464,211 470,214 478,223 486,239 495,248 532,274 532,269 538,271 541,268 545,270 544,243 546,236 538,229 533,230 530,233 531,227 527,224 524,215 517,215 513,212 513,207 516,203 515,201 511,199 506,203 502,205 507,201 506,198 499,197 494,191 488,190 482,184 480,185 481,188 477,186 466,176 449,169 448,165 439,158ZM645,77 644,74 638,95 634,99 636,101 635,105 631,107 630,106 621,115 621,119 613,136 598,147 598,151 595,152 595,163 597,165 581,164 578,162 573,170 572,179 574,185 578,188 577,194 580,196 579,199 584,199 588,202 593,222 601,220 601,222 610,217 612,225 617,221 622,219 625,214 629,217 632,215 633,218 640,213 640,216 642,214 645,224 659,213 661,205 660,203 662,202 661,198 663,197 663,194 660,192 662,189 659,188 664,180 663,177 665,178 672,170 669,157 673,147 672,145 679,146 684,142 668,133 671,128 664,120 661,120 660,117 656,115 664,112 660,107 661,104 665,104 670,100 665,95 666,93 675,88 675,84 664,82 660,85 661,83 660,81 655,85 656,78 650,76 649,73ZM29,-587 31,-593 27,-596 18,-588 9,-586 8,-584 1,-581 -3,-575 -9,-573 -6,-571 -10,-568 -8,-566 -16,-558 -15,-554 -5,-554 -4,-559 -2,-558 1,-563 0,-566 4,-567 10,-575ZM-7,-552 -19,-552 -19,-549 -22,-548 -22,-543 -26,-540 -27,-535 -26,-533 -20,-534 -17,-529 -21,-526 -5,-523 -3,-524 -8,-528 -12,-538 -11,-545ZM472,-588 472,-585 478,-584 482,-580 481,-578 482,-575 494,-566 500,-562 508,-561 535,-539 545,-535 561,-519 568,-516 562,-526 566,-530 573,-526 569,-530 565,-533 563,-531 550,-535 535,-550 537,-557 547,-556 503,-572 491,-581ZM596,-512 572,-511 572,-509 583,-501 594,-488 594,-485 590,-481 594,-478 594,-472 608,-461 607,-469 609,-472 600,-471 598,-475 603,-476 604,-484 617,-489 610,-502 613,-510 612,-520 611,-516 606,-517 600,-525 602,-517ZM615,-471 611,-468 613,-465 615,-464 616,-467 619,-463 618,-460 613,-463 612,-461 622,-444 624,-445 627,-444 633,-435 638,-424 641,-407 639,-395 633,-397 632,-404 631,-399 636,-391 638,-381 641,-374 638,-369 635,-371 630,-360 623,-354 622,-332 620,-330 622,-325 627,-330 632,-331 629,-337 635,-342 641,-357 647,-360 648,-355 651,-352 657,-349 659,-350 657,-362 659,-367 654,-369 652,-374 655,-371 658,-375 658,-371 665,-379 663,-388 665,-389 669,-384 665,-394 669,-395 665,-402 667,-403 668,-398 672,-394 672,-401 670,-405 670,-410 663,-413 657,-425 646,-435 646,-442 638,-455 628,-462 622,-464ZM645,-351 640,-348 638,-338 635,-339 637,-332 635,-325 637,-328 644,-322 646,-323 644,-333 645,-337 651,-337 650,-347ZM627,-322 621,-323 619,-308 625,-306 621,-307 625,-302 626,-306 629,-307 624,-312 629,-310 631,-308 632,-299 637,-295 637,-291 642,-292 639,-296 640,-299 644,-290 645,-296 644,-297 646,-299 639,-319 635,-323 632,-321 631,-325ZM622,-129 620,-147 616,-165 614,-171 610,-172 606,-167 606,-146 612,-135ZM540,-57 534,-61 534,-59 522,-53 518,-44 521,-35 530,-34 535,-39ZM238,138 243,142 240,141 238,159 237,157 240,172 243,180 248,181 260,174 262,164 255,152 247,142 241,138ZM-98,406 -107,395 -112,399 -110,403 -112,408 -118,413 -121,412 -121,415 -123,420 -121,423 -123,423 -127,427 -127,424 -128,424 -131,432 -133,429 -138,432 -139,437 -142,435 -161,439 -162,445 -167,452 -166,462 -161,475 -161,481 -168,495 -171,496 -174,508 -168,521 -168,530 -164,538 -151,544 -133,540 -128,536 -105,465 -104,453 -100,448 -101,433 -99,433 -95,439 -93,435 -92,430ZM-78,-646 -80,-653 -83,-650 -85,-652 -84,-650 -87,-649 -83,-645 -86,-644 -81,-639 -82,-638 -76,-637 -69,-640 -68,-643 -72,-647 -75,-647 -73,-650ZM-88,-649 -89,-653 -98,-643 -94,-652 -99,-649 -100,-653 -95,-654 -99,-654 -101,-657 -103,-655 -106,-651 -103,-651 -106,-648 -107,-649 -110,-640 -106,-640 -103,-643 -101,-642 -104,-639 -99,-639 -101,-636 -111,-638 -113,-635 -105,-632 -115,-633 -117,-620 -94,-635 -89,-635 -88,-639 -91,-643 -89,-646 -92,-645ZM-402,-277 -401,-288 -409,-286 -411,-288 -415,-275 -420,-269 -419,-265 -417,-264 -415,-266 -411,-264ZM-394,-296 -390,-306 -392,-303 -400,-302 -403,-293 -401,-289ZM-368,-232 -384,-235 -387,-239 -391,-239 -391,-241 -396,-238 -384,-220 -379,-217 -376,-220 -376,-225ZM-1175,-122 -1165,-135 -1171,-145 -1175,-148ZM-343,-510 -343,-512 -351,-518 -354,-515 -357,-515 -358,-513 -360,-514 -363,-513 -370,-506 -374,-506 -373,-503 -369,-503 -385,-492 -377,-497 -373,-497 -377,-495 -373,-496 -374,-493 -376,-493 -378,-489 -386,-487 -387,-483 -385,-484 -382,-479 -376,-477 -382,-476 -384,-470 -382,-469 -389,-464 -389,-460 -389,-463 -391,-461 -394,-465 -398,-465 -403,-464 -399,-463 -402,-458 -406,-457 -413,-458 -415,-456 -415,-454 -411,-453 -410,-451 -412,-450 -408,-444 -401,-444 -409,-442 -415,-446 -433,-442 -430,-440 -422,-439 -420,-435 -416,-438 -413,-437 -408,-431 -402,-431 -394,-423 -384,-422 -383,-424 -388,-429 -384,-428 -384,-430 -376,-431 -370,-437 -372,-441 -377,-443 -378,-445 -373,-448 -375,-455 -372,-451 -368,-457 -369,-467 -364,-477 -364,-485 -367,-486 -369,-489 -369,-491 -367,-488 -362,-488 -364,-491 -359,-490 -347,-495 -346,-498 -357,-506 -352,-508ZM-394,-496 -391,-497 -392,-499 -396,-497 -397,-497 -394,-500 -398,-502 -405,-500 -402,-497 -408,-495 -415,-502 -418,-498 -417,-496 -423,-495 -420,-487 -431,-486 -424,-482 -430,-485 -432,-485 -433,-483 -436,-485 -435,-482 -440,-482 -436,-479 -441,-479 -437,-476 -441,-476 -435,-472 -431,-471 -430,-473 -429,-471 -420,-469 -416,-466 -409,-471 -400,-483 -394,-482 -392,-485 -391,-483 -390,-485 -392,-486 -390,-487 -388,-493ZM-303,-620 -301,-625 -305,-624 -307,-626 -310,-626 -310,-631 -314,-627 -311,-633 -313,-634 -317,-633 -314,-638 -321,-636 -321,-637 -327,-637 -322,-641 -318,-642 -314,-649 -315,-651 -321,-646 -319,-652 -324,-651 -325,-648 -326,-652 -328,-650 -330,-652 -330,-649 -326,-646 -326,-641 -330,-642 -329,-639 -331,-638 -337,-646 -338,-645 -335,-639 -338,-636 -335,-635 -340,-635 -338,-633 -338,-632 -344,-633 -344,-636 -348,-634 -343,-628 -344,-625 -343,-624 -346,-622 -344,-614 -323,-605 -312,-605 -306,-608 -308,-612 -305,-613 -306,-614 -303,-616 -303,-618 -299,-618ZM-336,-281 -335,-279 -333,-278 -333,-279ZM-331,-280 -336,-284 -337,-284 -335,-282ZM-219,-40 -215,-37 -218,-41ZM-11,-630 -11,-632 -14,-631 -13,-630ZM-3,-631 -5,-631 -6,-629 -3,-628ZM-43,122 -53,120 -56,122 -51,125ZM3,37 6,34 5,32 2,36ZM-22,-37 -26,-38 -31,-34 -24,-35ZM-173,69 -175,65 -176,64 -177,66ZM-193,78 -198,74 -198,77ZM-78,-28 -78,-32 -79,-32 -79,-29ZM-98,-71 -97,-73 -99,-75 -100,-73ZM1153,68 1152,64 1147,62 1138,59 1135,59 1141,65ZM1124,62 1120,61 1117,57 1111,56 1111,59 1120,65 1124,64ZM696,67 692,67 691,70ZM631,268 642,263 640,261 628,265 626,268ZM827,-20 827,-22 826,-25 826,-21ZM890,-170 889,-175 888,-176 888,-171ZM1169,128 1167,127 1162,125 1162,127ZM1161,58 1160,60 1164,70 1172,79 1168,67 1165,66 1165,62ZM1175,91 1173,91 1173,94 1175,93ZM1157,75 1157,77 1160,77 1160,76ZM1129,78 1126,74 1124,83 1127,79 1131,84ZM1134,86 1134,81 1133,81 1132,85ZM1125,87 1126,88 1126,84ZM1117,79 1118,74 1115,73 1115,76ZM1123,79 1122,76 1121,75 1120,79ZM1104,70 1106,68 1104,68ZM908,312 907,311 907,310 906,312ZM856,260 856,258 855,255 854,256ZM1010,320 1008,321 1010,325 1011,323ZM931,321 937,315 936,313 932,316ZM903,283 903,281 899,290 906,290 906,288 904,287 905,282ZM900,246 902,242 903,239ZM833,275 829,269 827,276ZM833,268 830,266 832,272 837,275 844,266 840,263ZM621,516 621,514 620,509 619,513ZM881,710 884,707 886,701 882,706ZM921,717 917,718 918,719 920,720ZM923,706 920,708 919,716 924,711ZM850,635 850,633 848,633 838,638 839,640 846,641 854,637 853,635ZM1066,469 1068,464 1066,466ZM1069,439 1075,425 1075,419 1069,436ZM1056,401 1054,402 1055,406ZM664,17 666,15 664,14ZM661,-7 658,-7 660,-3 663,-5ZM661,1 661,-2 659,-3ZM692,5 693,1 693,0 691,2ZM704,13 707,-2 704,-14 703,6ZM716,3 715,0 712,-1 708,6 712,8ZM686,83 685,81 682,86ZM702,58 704,55 701,54 698,57ZM730,-5 732,-5 730,-8ZM726,-4 724,-8 724,-11 723,-6ZM673,-32 673,-29 675,-28 675,-32ZM680,-14 679,-21 679,-22 678,-17ZM685,-19 684,-22 683,-21ZM691,-28 686,-32 685,-31ZM696,-25 690,-26 692,-17 694,-23 702,-20ZM695,-43 696,-48 693,-50 693,-44ZM668,-51 666,-50 668,-46 669,-47ZM1018,98 1018,94 1015,94 1015,96ZM1008,97 1008,93 1007,93 1006,95ZM999,39 991,43 990,48 997,43ZM1087,48 1087,43 1086,40 1085,43ZM1021,16 1020,14 1019,14 1019,16ZM1033,29 1032,26 1030,26 1027,30 1030,31ZM1061,152 1061,151 1057,148 1060,154 1063,154 1063,150ZM1052,147 1051,143 1050,143 1049,146ZM1054,143 1053,149 1058,148 1058,144ZM1059,129 1059,126 1058,124 1057,126ZM1080,124 1075,126 1077,127 1080,127ZM1099,159 1097,158 1096,161ZM1093,165 1088,164 1087,164 1088,167 1091,167ZM976,169 974,168 971,168 975,170ZM867,90 870,91 871,90 874,94 879,91 872,88ZM870,103 879,103 886,98 878,100ZM923,188 922,186 920,189 920,190ZM815,130 811,132 809,135 815,135 816,133ZM821,121 821,116 819,116 817,118 819,121ZM819,114 814,117 813,118 818,116ZM815,104 811,107 810,109 814,110 815,108 816,110 817,108 814,106 818,108 822,105 821,103ZM782,88 785,83 784,78 781,84ZM777,128 778,124 777,124ZM779,131 778,129 778,131ZM781,123 778,125 779,127 781,130 785,130 785,128 782,127ZM791,139 784,137 782,142 784,143ZM872,167 870,164 866,170 868,171 867,175 870,178 873,176ZM871,179 866,177 867,186 869,188ZM852,180 854,173 854,169ZM850,180 850,176 849,175ZM796,168 797,164 793,169ZM741,200 740,198 738,202 737,217 743,210 740,208ZM736,211 737,206 736,202 733,206 733,214ZM730,216 729,212 728,211 727,214ZM740,196 741,192 738,193ZM769,159 768,153 767,153 766,155ZM771,149 762,153 761,154ZM760,155 750,155 750,160ZM735,154 732,155 733,161 735,156 736,160 736,157 739,156 738,154 736,156ZM759,68 760,64 758,61ZM750,81 748,78 747,78 748,81ZM714,235 714,228 713,226ZM844,202 843,200 841,201ZM832,223 834,221 836,219 835,219ZM838,216 841,209 840,202 835,212 836,217ZM820,223 821,219 818,220ZM799,231 801,233 802,231ZM787,229 777,232 776,237 783,234ZM746,288 751,283 750,281 744,286ZM762,244 760,248 768,244 767,243ZM757,251 758,246 755,250ZM755,248 749,250 747,254 751,253ZM748,252 747,250 745,253ZM703,269 705,266 704,265ZM663,108 664,105 661,105ZM661,218 663,214 662,207 659,213ZM582,203 585,200 582,200ZM560,146 561,142 559,139 556,143 559,144 558,146ZM490,184 487,186 488,189 490,188ZM500,196 499,193 497,191 498,195ZM507,197 506,196 500,194 501,197ZM508,195 506,193 503,193 503,194ZM519,189 516,191 518,191ZM523,187 521,188 520,190 522,189 524,192ZM530,204 525,202 524,204ZM525,206 522,208 524,210 526,207ZM516,208 514,207 513,209 515,209ZM569,232 570,225 564,225 564,233 566,231ZM443,202 439,203 448,212 449,207ZM505,275 506,273 503,273ZM483,253 482,249 479,247ZM477,247 479,245 477,244ZM475,242 473,239 471,239 472,242ZM466,237 467,235 463,228 460,228 459,231 462,236ZM455,224 458,220 455,217ZM431,194 424,189 422,190 423,192ZM-211,-432 -211,-435 -215,-435 -214,-431ZM-70,-628 -72,-630 -74,-629ZM-16,-627 -17,-629 -19,-628 -18,-627ZM-1,-644 -6,-642 -5,-641 -1,-640 0,-643ZM-8,-640 -8,-636 -2,-636 -4,-638ZM0,-639 -2,-639 0,-636 1,-637ZM-113,-642 -109,-650 -112,-645ZM-22,-528 -22,-532 -25,-532ZM60,-554 60,-556 57,-556 58,-555ZM70,-549 75,-553 71,-553ZM78,-556 77,-558 75,-560 74,-557ZM92,-588 90,-586 92,-586ZM75,-585 74,-588 73,-586ZM110,-612 107,-611 107,-610 111,-611ZM103,-618 103,-621 101,-618ZM41,-628 43,-627 45,-627 44,-628ZM120,-645 118,-646 117,-644ZM195,-684 193,-687 189,-687ZM215,-678 212,-679 209,-678ZM248,-671 246,-672 246,-669ZM557,-641 551,-650 549,-651 553,-642ZM599,-565 597,-573 595,-578ZM601,-547 600,-559 598,-560 599,-554 597,-552 605,-537ZM450,-567 446,-565 449,-561 453,-561ZM448,-560 445,-561 446,-558ZM601,-532 605,-522 608,-520 603,-534ZM638,-178 637,-176 638,-175 638,-176ZM636,-173 634,-174 634,-172ZM657,-226 656,-228 654,-224 656,-215ZM656,-251 656,-255 656,-256 653,-250ZM648,-280 649,-283 647,-283ZM650,-285 650,-288 649,-291ZM616,-298 617,-296 618,-296 618,-298ZM630,-300 630,-302 629,-304 628,-303ZM635,-414 634,-418 631,-420 632,-416ZM647,-354 646,-355 645,-357 645,-352ZM618,-301 618,-303 616,-304 617,-302ZM608,-319 608,-322 606,-323ZM601,-320 599,-322 598,-319ZM596,-316 594,-317 593,-316 595,-314ZM593,-289 598,-293 597,-295 594,-292ZM573,-245 568,-246 566,-245 570,-244ZM584,-229 586,-231 583,-230ZM500,-62 499,-62 499,-60ZM499,78 496,79 499,82 499,80ZM516,187 515,186 513,188 515,188ZM463,138 460,138 461,140ZM442,125 443,121 442,121ZM395,147 396,145 394,143 393,146ZM374,107 374,105 373,103 372,105ZM374,95 375,83 373,79 374,71 372,74 374,87 372,92ZM435,88 433,89 436,91 436,90ZM437,78 435,78 436,81 437,81ZM434,70 432,68 433,72ZM369,11 369,8 366,9 367,10ZM367,1 368,3 369,3 370,2ZM333,-22 334,-24 333,-27ZM331,-21 331,-26 327,-29 329,-23 328,-20ZM-234,-630 -230,-628 -228,-629 -229,-630ZM-274,-172 -271,-173 -269,-177 -274,-175ZM-282,-170 -281,-169 -280,-172ZM-279,-183 -277,-183 -275,-184 -276,-184ZM-290,-189 -289,-191 -290,-192 -292,-191ZM-293,-199 -292,-201 -294,-202ZM-281,-202 -279,-205 -282,-206 -283,-202ZM-275,-213 -276,-214 -280,-213 -276,-212 -278,-211 -275,-209ZM-280,-223 -283,-224 -284,-222 -282,-221ZM-653,-332 -654,-329 -650,-328 -651,-330ZM-689,-274 -680,-277 -688,-279ZM-661,-266 -657,-265 -655,-268 -659,-267ZM-671,-261 -666,-259 -662,-264ZM-774,9 -774,6 -778,5ZM-678,-267 -680,-269 -682,-268 -683,-265 -680,-264ZM-840,-198 -837,-199 -838,-201 -840,-201ZM-701,-279 -699,-280 -702,-281ZM-826,-172 -827,-170 -826,-169 -824,-170ZM-848,-165 -846,-167 -848,-167ZM-694,-287 -691,-289 -691,-292 -693,-291ZM-833,-186 -835,-189 -836,-186ZM-838,-160 -838,-162 -839,-166 -841,-161ZM-162,393 -165,393 -161,396 -161,394ZM-154,403 -153,401 -155,399 -155,402ZM-173,390 -174,384 -175,384 -176,388ZM-218,342 -215,342 -214,339ZM-219,325 -219,322 -221,317 -222,322ZM-9,490 -7,487 -9,485 -13,489ZM-30,499 -32,495 -36,495 -35,499ZM-214,308 -216,308 -216,314 -214,312ZM-558,145 -562,150 -560,152 -556,148ZM-588,184 -586,182 -588,180 -590,182ZM-1166,364 -1168,362 -1169,364 -1168,365ZM-430,-199 -428,-199 -430,-201ZM-391,-475 -387,-478 -392,-476ZM-381,-490 -379,-493 -379,-494 -382,-492ZM-376,-501 -374,-503 -375,-506 -378,-503ZM-381,-499 -384,-500 -385,-497 -383,-497ZM-317,-521 -321,-520 -320,-518 -323,-515 -317,-519ZM-395,-466 -397,-469 -399,-466ZM-339,-512 -338,-516 -340,-515ZM-321,-556 -322,-558 -324,-554 -323,-556ZM-367,-519 -357,-523 -363,-523ZM-368,-512 -365,-516 -369,-515 -370,-508 -366,-509ZM-369,-519 -370,-520 -371,-520 -370,-518ZM-217,-453 -220,-454 -221,-452ZM-262,-422 -252,-431 -261,-425ZM-278,-413 -277,-414 -278,-417 -280,-415ZM-290,-410 -289,-412 -290,-415 -294,-411ZM-293,-420 -294,-422 -296,-421 -296,-420ZM-299,-419 -302,-424 -303,-423ZM-305,-424 -302,-426 -301,-427 -305,-425ZM-402,-428 -403,-430 -405,-430 -404,-428ZM-383,-301 -386,-301 -386,-300 -384,-299ZM-447,-292 -446,-295 -449,-297 -449,-295ZM-476,-296 -472,-295 -472,-297ZM-656,-462 -655,-463 -657,-465 -657,-464ZM-661,-466 -661,-468 -661,-472 -662,-469ZM-664,-468 -664,-471 -665,-472 -666,-470ZM-656,-439 -658,-445 -659,-443ZM-341,-310 -339,-309 -340,-311ZM-341,-302 -340,-300 -341,-305ZM-343,-306 -342,-309 -342,-312 -343,-309ZM-326,-218 -329,-217 -326,-214 -326,-215ZM-326,-231 -326,-235 -328,-236 -328,-232ZM-1116,183 -1114,182 -1114,180ZM-1173,-158 -1174,-161 -1175,-162 -1175,-156ZM-1165,-196 -1164,-200 -1165,-202 -1167,-197ZM-1173,-149 -1172,-152 -1175,-154 -1175,-150ZM-1175,-166 -1173,-169 -1175,-170ZM709,-19 707,-21 705,-20 707,-19ZM682,270 683,268 683,267 681,268ZM56,-481 56,-483 53,-483 54,-481ZM-1165,-187 -1168,-196 -1167,-204 -1155,-249 -1155,-253 -1158,-250 -1155,-262 -1159,-259 -1156,-266 -1156,-270 -1157,-270 -1155,-273 -1155,-288 -1159,-306 -1165,-302 -1160,-309 -1164,-324 -1170,-177 -1168,-178ZM-1175,-174 -1175,-115 -1174,-111 -1172,-117 -1170,-177ZM-1175,367 -1171,366 -1172,361 -1164,360 -1162,363 -1165,363 -1164,364 -1157,364 -1157,358 -1154,364 -1144,367 -1144,359 -1142,355 -1135,351 -1136,335 -1126,306 -1126,280 -1121,271 -1121,261 -1118,236 -1120,191 -1115,180 -1116,177 -1114,175 -1112,182 -1109,182 -1102,171 -1097,157 -1098,160 -1095,154 -1086,148 -1078,137 -1077,138 -1071,132 -1063,113 -1061,96 -1062,59 -1073,50 -1079,43 -1087,13 -1099,-14 -1104,-19 -1114,-25 -1117,-31 -1121,-33 -1130,-51 -1132,-49 -1137,-51 -1141,-49 -1138,-55 -1139,-56 -1144,-49 -1148,-47 -1143,-57 -1140,-59 -1139,-63 -1143,-62 -1143,-64 -1140,-66 -1139,-73 -1141,-73 -1142,-82 -1146,-80 -1145,-88 -1157,-118 -1159,-119 -1159,-117 -1160,-120 -1165,-124 -1172,-117 -1175,-41ZM-138,-554 -144,-555 -144,-554 -142,-552ZM-139,-551 -141,-551 -142,-549 -140,-550ZM-190,-547 -194,-548 -195,-546ZM-167,-553 -171,-551 -173,-548 -169,-548 -166,-551ZM-157,-553 -157,-556 -165,-551 -159,-551ZM-181,-546 -178,-551 -175,-553 -182,-548 -190,-546 -182,-544 -178,-545 -177,-548ZM-183,-548 -181,-552 -186,-550ZM-110,-712 -109,-713 -107,-714 -109,-714ZM-136,-702 -133,-703 -133,-704 -138,-705ZM-161,-697 -159,-697 -155,-699 -157,-699ZM-186,-687 -178,-690 -178,-691 -182,-690ZM-194,-682 -196,-684 -200,-682 -198,-679ZM-107,-722 -101,-719 -97,-725 -108,-725ZM-351,-725 -352,-722 -348,-720 -345,-724 -342,-715 -338,-717 -339,-715 -334,-714 -332,-717 -333,-712 -343,-713 -342,-711 -339,-710 -340,-708 -337,-708 -339,-707 -335,-704 -331,-707 -333,-703 -326,-700 -312,-699 -307,-696 -301,-699 -305,-692 -302,-692 -300,-686 -292,-677 -277,-673 -276,-671 -274,-672 -268,-668 -268,-681 -272,-686 -275,-686 -274,-687 -268,-685 -271,-694 -266,-692 -263,-694 -262,-688 -257,-686 -254,-687 -254,-692 -253,-692 -252,-688 -256,-682 -264,-674 -264,-672 -258,-673 -263,-671 -261,-668 -249,-674 -253,-675 -251,-676 -246,-676 -240,-688 -241,-689 -234,-690 -238,-695 -232,-690 -238,-686 -241,-679 -231,-682 -226,-690 -234,-699 -233,-700 -231,-697 -229,-700 -230,-695 -226,-693 -222,-696 -224,-693 -222,-692 -226,-684 -221,-680 -216,-681 -217,-687 -213,-689 -209,-689 -213,-688 -213,-683 -210,-681 -206,-682 -201,-686 -207,-686 -201,-689 -203,-690 -202,-692 -198,-688 -198,-685 -191,-688 -185,-692 -186,-695 -181,-700 -181,-697 -177,-696 -177,-690 -170,-693 -170,-697 -167,-699 -167,-696 -165,-697 -164,-701 -168,-701 -166,-702 -154,-704 -146,-702 -134,-708 -132,-707 -130,-702 -126,-704 -121,-701 -118,-702 -111,-700 -108,-705 -110,-708 -115,-709 -113,-713 -127,-716 -108,-717 -110,-720 -115,-721 -111,-723 -111,-725ZM-363,-725 -364,-722 -360,-720 -354,-724ZM-380,-724 -380,-722 -371,-720 -365,-721 -364,-725ZM-385,-725 -382,-723 -380,-725ZM-416,-724 -413,-722 -400,-722 -399,-724 -397,-722 -387,-725ZM-424,-724 -425,-722 -423,-721 -417,-725ZM269,-725 269,-720 261,-716 263,-712 259,-715 256,-710 252,-714 247,-710 246,-706 252,-700 253,-696 246,-701 251,-701 246,-704 246,-696 244,-698 244,-703 233,-687 237,-687 239,-680 241,-679 242,-682 244,-679 250,-678 247,-673 252,-670 244,-666 244,-661 242,-658 234,-657 246,-645 239,-644 231,-644 231,-647 228,-647 230,-645 221,-646 220,-646 226,-648 222,-651 220,-649 219,-652 216,-651 214,-654 207,-653 205,-651 207,-649 204,-649 204,-647 198,-646 197,-643 203,-640 204,-637 203,-636 203,-634 197,-629 191,-627 189,-631 179,-624 177,-618 179,-618 183,-612 186,-611 183,-611 172,-620 172,-617 169,-616 167,-618 164,-615 165,-612 168,-614 168,-610 162,-600 162,-596 161,-594 160,-601 162,-608 161,-629 158,-634 151,-635 156,-635 149,-640 150,-637 146,-640 141,-640 133,-635 134,-632 132,-630 130,-635 122,-631 123,-637 116,-636 115,-625 119,-621 121,-621 114,-618 119,-616 121,-614 121,-612 120,-615 116,-615 113,-609 112,-610 110,-608 110,-610 109,-610 103,-606 103,-604 106,-606 98,-598 93,-590 91,-590 93,-588 93,-586 90,-585 90,-583 96,-582 93,-581 92,-580 100,-576 97,-571 101,-568 96,-570 97,-576 78,-566 83,-555 97,-549 98,-543 103,-537 102,-532 100,-533 98,-541 98,-534 97,-536 94,-543 95,-549 90,-548 79,-552 74,-551 72,-548 76,-546 74,-545 71,-546 68,-544 71,-541 83,-537 80,-536 67,-538 66,-548 63,-553 60,-553 63,-546 59,-542 58,-537 66,-529 65,-520 67,-513 72,-513 77,-515 85,-513 88,-507 88,-501 95,-500 90,-499 86,-501 84,-508 79,-513 74,-510 72,-509 72,-505 76,-498 73,-489 67,-479 56,-480 51,-483 59,-484 58,-482 60,-481 63,-484 62,-487 64,-488 68,-497 68,-505 63,-510 58,-532 53,-536 54,-551 41,-552 39,-537 33,-530 34,-527 36,-526 37,-513 37,-515 40,-514 45,-507 48,-507 45,-500 25,-512 11,-515 8,-512 11,-505 7,-502 6,-498 3,-499 3,-505 -6,-500 -13,-500 -16,-496 -23,-497 -20,-499 -21,-504 -17,-505 -20,-505 -27,-502 -26,-500 -27,-499 -29,-501 -45,-495 -45,-493 -49,-492 -51,-486 -57,-484 -63,-492 -60,-495 -54,-496 -56,-503 -67,-507 -64,-502 -69,-491 -67,-487 -71,-477 -74,-482 -78,-484 -93,-477 -92,-467 -96,-466 -108,-475 -111,-471 -110,-467 -106,-465 -106,-462 -110,-460 -120,-470 -120,-481 -116,-487 -121,-492 -119,-493 -124,-503 -119,-501 -119,-498 -115,-493 -97,-483 -89,-484 -82,-489 -81,-499 -98,-520 -106,-524 -108,-522 -109,-522 -107,-525 -111,-527 -111,-529 -107,-529 -110,-533 -113,-530 -117,-534 -120,-533 -119,-536 -122,-539 -116,-537 -112,-539 -118,-546 -123,-541 -121,-545 -122,-546 -119,-548 -121,-550 -126,-545 -129,-545 -125,-550 -136,-544 -129,-550 -132,-554 -143,-546 -143,-551 -149,-552 -149,-547 -150,-549 -154,-550 -156,-546 -160,-545 -155,-551 -161,-547 -158,-551 -164,-549 -164,-547 -166,-550 -168,-547 -179,-544 -176,-541 -182,-543 -184,-538 -183,-543 -191,-541 -192,-540 -189,-540 -191,-535 -192,-538 -196,-537 -193,-534 -199,-536 -202,-535 -202,-533 -206,-534 -209,-530 -205,-528 -212,-529 -212,-527 -220,-524 -220,-522 -217,-522 -219,-521 -226,-522 -227,-520 -244,-515 -243,-512 -234,-514 -235,-511 -241,-509 -244,-511 -244,-514 -247,-514 -246,-515 -249,-517 -251,-514 -254,-514 -255,-510 -257,-515 -264,-514 -258,-511 -261,-510 -266,-514 -269,-513 -267,-512 -270,-513 -270,-514 -275,-514 -277,-511 -271,-506 -279,-512 -280,-507 -282,-507 -284,-505 -278,-500 -276,-501 -275,-498 -271,-500 -272,-497 -277,-496 -277,-499 -285,-504 -288,-500 -285,-498 -290,-498 -290,-493 -292,-494 -296,-490 -286,-494 -281,-492 -292,-490 -290,-488 -297,-489 -300,-485 -291,-485 -297,-482 -296,-480 -298,-480 -300,-482 -303,-478 -300,-468 -294,-466 -280,-469 -279,-471 -277,-468 -269,-474 -273,-468 -270,-465 -271,-465 -276,-458 -280,-436 -283,-432 -284,-434 -285,-427 -288,-423 -281,-419 -278,-424 -273,-425 -266,-422 -257,-430 -247,-443 -246,-443 -249,-447 -244,-445 -234,-446 -231,-448 -235,-449 -227,-451 -227,-462 -230,-465 -225,-474 -218,-479 -218,-482 -213,-482 -212,-485 -212,-484 -207,-487 -192,-489 -185,-493 -185,-498 -180,-502 -173,-506 -170,-503 -163,-501 -162,-496 -164,-491 -169,-491 -188,-480 -193,-480 -198,-476 -202,-464 -209,-454 -204,-449 -207,-446 -203,-446 -203,-444 -205,-442 -188,-441 -181,-443 -183,-441 -171,-440 -171,-436 -166,-433 -166,-428 -170,-432 -176,-430 -177,-431 -180,-428 -192,-435 -206,-434 -209,-425 -204,-423 -211,-412 -217,-411 -219,-421 -225,-422 -234,-413 -242,-395 -246,-397 -241,-400 -239,-403 -244,-398 -250,-398 -256,-394 -260,-395 -260,-400 -258,-399 -261,-402 -289,-404 -291,-407 -292,-404 -289,-402 -290,-400 -292,-408 -294,-413 -296,-415 -307,-413 -309,-416 -306,-419 -312,-424 -309,-425 -310,-431 -306,-435 -297,-440 -292,-440 -294,-444 -284,-454 -295,-452 -299,-454 -304,-452 -301,-450 -297,-452 -299,-448 -301,-449 -304,-448 -305,-451 -313,-441 -312,-437 -316,-427 -320,-426 -319,-415 -320,-420 -323,-422 -327,-417 -327,-420 -329,-419 -328,-422 -330,-423 -333,-425 -335,-421 -336,-424 -345,-427 -352,-426 -364,-419 -366,-416 -366,-414 -370,-417 -367,-413 -371,-416 -384,-418 -393,-411 -403,-413 -405,-411 -404,-409 -408,-410 -413,-415 -412,-419 -415,-421 -421,-409 -429,-414 -430,-419 -441,-423 -442,-422 -440,-419 -442,-420 -442,-418 -445,-418 -445,-414 -437,-405 -436,-402 -438,-401 -435,-398 -434,-396 -437,-398 -439,-394 -440,-389 -438,-384 -443,-378 -442,-374 -444,-368 -444,-376 -461,-358 -466,-358 -475,-367 -482,-371 -489,-380 -497,-385 -499,-391 -513,-392 -518,-381 -523,-377 -528,-368 -552,-349 -550,-346 -546,-348 -545,-348 -549,-346 -551,-346 -553,-344 -549,-342 -549,-341 -550,-342 -562,-328 -554,-321 -546,-318 -546,-311 -545,-312 -544,-311 -547,-309 -548,-302 -546,-298 -540,-300 -532,-299 -516,-289 -507,-293 -499,-291 -492,-298 -484,-299 -485,-304 -483,-310 -466,-317 -466,-319 -462,-320 -453,-317 -441,-319 -436,-330 -432,-333 -424,-333 -413,-319 -394,-320 -386,-323 -378,-313 -382,-301 -381,-293 -378,-290 -375,-278 -372,-273 -368,-271 -367,-265 -365,-263 -366,-262 -363,-261 -363,-256 -359,-251 -360,-238 -369,-230 -366,-227 -360,-231 -357,-235 -352,-235 -350,-240 -353,-246 -347,-252 -340,-247 -338,-241 -336,-245 -338,-251 -349,-267 -345,-270 -353,-274 -356,-279 -358,-286 -356,-297 -361,-308 -359,-314 -356,-316 -355,-322 -343,-320 -343,-318 -346,-318 -347,-310 -341,-313 -339,-312 -340,-303 -338,-298 -341,-298 -338,-288 -332,-284 -329,-276 -332,-279 -333,-280 -324,-268 -320,-259 -328,-244 -325,-239 -325,-229 -322,-225 -319,-224 -323,-223 -322,-217 -311,-214 -306,-209 -309,-207 -317,-214 -324,-211 -322,-204 -324,-201 -322,-196 -320,-199 -319,-192 -315,-195 -313,-190 -312,-203 -309,-199 -306,-200 -308,-206 -304,-206 -301,-201 -300,-202 -299,-208 -308,-218 -303,-219 -303,-222 -302,-219 -301,-219 -303,-231 -301,-236 -298,-236 -297,-228 -295,-227 -296,-231 -292,-226 -293,-231 -289,-227 -291,-232 -291,-236 -279,-235 -274,-231 -272,-228 -267,-227 -274,-222 -260,-229 -248,-226 -246,-228 -252,-234 -254,-245 -250,-247 -246,-254 -242,-254 -234,-269 -234,-267 -229,-267 -226,-276 -221,-277 -214,-283 -207,-284 -206,-282 -204,-288 -204,-281 -200,-280 -202,-279 -208,-281 -205,-279 -207,-278 -203,-274 -194,-273 -194,-271 -205,-267 -198,-262 -200,-256 -197,-253 -183,-258 -176,-256 -173,-260 -182,-261 -184,-266 -184,-271 -181,-273 -183,-270 -176,-275 -148,-277 -148,-274 -155,-273 -155,-271 -161,-272 -157,-265 -161,-264 -165,-258 -169,-257 -171,-260 -173,-257 -159,-244 -152,-234 -141,-223 -139,-215 -143,-209 -154,-205 -161,-208 -170,-208 -182,-215 -185,-215 -187,-220 -193,-221 -195,-226 -208,-228 -218,-227 -228,-222 -245,-228 -247,-225 -241,-221 -249,-222 -251,-221 -249,-219 -268,-224 -275,-220 -277,-215 -270,-214 -272,-212 -271,-207 -274,-206 -272,-202 -276,-202 -277,-206 -279,-202 -272,-196 -275,-193 -273,-187 -276,-185 -267,-183 -274,-181 -262,-178 -261,-173 -257,-171 -250,-170 -247,-176 -242,-175 -230,-163 -222,-163 -211,-168 -206,-164 -199,-167 -198,-165 -203,-160 -205,-141 -209,-138 -223,-113 -229,-108 -245,-108 -248,-111 -249,-109 -252,-112 -250,-114 -248,-112 -250,-115 -257,-117 -278,-112 -298,-125 -312,-129 -313,-135 -327,-142 -327,-147 -339,-155 -355,-151 -359,-147 -359,-138 -362,-135 -367,-132 -373,-133 -381,-144 -398,-156 -398,-169 -413,-181 -421,-184 -429,-192 -429,-197 -432,-197 -431,-199 -434,-201 -434,-207 -420,-215 -420,-227 -411,-233 -411,-235 -418,-234 -417,-240 -420,-240 -420,-243 -437,-245 -440,-249 -444,-250 -447,-253 -459,-253 -462,-258 -469,-263 -480,-265 -491,-270 -525,-269 -532,-274 -531,-278 -535,-278 -544,-284 -546,-292 -544,-295 -550,-297 -570,-283 -588,-284 -598,-280 -611,-271 -616,-263 -619,-255 -628,-250 -647,-245 -661,-249 -674,-239 -684,-239 -699,-224 -713,-220 -726,-208 -733,-205 -744,-191 -741,-193 -741,-178 -748,-170 -746,-170 -749,-169 -749,-163 -754,-147 -772,-123 -782,-117 -787,-117 -784,-113 -784,-102 -782,-102 -784,-101 -784,-92 -774,-87 -784,-91 -787,-95 -791,-84 -788,-82 -792,-83 -792,-81 -788,-76 -790,-74 -787,-70 -788,-68 -778,-65 -784,-65 -784,-63 -780,-60 -784,-61 -785,-57 -785,-54 -782,-54 -784,-50 -782,-51 -780,-47 -781,-39 -775,-30 -777,-25 -773,-13 -775,-13 -776,-10 -773,-9 -777,-8 -776,2 -772,5 -774,10 -767,18 -747,58 -740,68 -733,75 -713,74 -704,76 -706,74 -693,79 -699,77 -693,78 -686,83 -683,81 -682,85 -685,84 -672,94 -645,90 -638,92 -633,89 -610,94 -606,93 -609,94 -599,99 -593,110 -589,112 -592,112 -589,114 -591,115 -591,121 -586,130 -583,129 -584,130 -580,131 -580,129 -577,132 -577,127 -576,132 -573,131 -574,128 -572,131 -561,134 -560,130 -557,133 -558,135 -557,134 -554,136 -554,142 -550,146 -547,145 -546,147 -549,147 -546,158 -549,171 -555,180 -553,181 -554,187 -557,187 -555,191 -550,193 -553,194 -557,189 -559,198 -563,201 -566,199 -563,209 -560,210 -561,212 -558,214 -561,214 -558,224 -553,227 -557,225 -536,257 -532,273 -530,276 -523,276 -532,277 -521,307 -521,311 -525,315 -516,341 -519,356 -526,361 -531,368 -537,393 -540,397 -539,424 -504,484 -501,506 -487,545 -468,568 -458,586 -446,602 -443,612 -447,615 -438,627 -437,634 -437,631 -434,631 -432,635 -419,640 -414,637 -400,636 -393,632 -370,635 -366,633 -360,634 -358,630 -349,630 -337,623 -313,600 -304,582 -294,574 -292,569 -289,553 -289,545 -290,547 -293,543 -291,539 -285,535 -267,529 -262,523 -261,520 -263,520 -263,502 -263,501 -265,504 -266,495 -273,481 -274,472 -271,474 -260,465 -254,463 -248,454 -242,450 -224,444 -215,439 -216,437 -207,428 -204,421 -204,417 -206,418 -207,400 -209,400 -207,396 -209,381 -207,374 -217,366 -218,357 -221,348 -220,343 -221,337 -218,332 -227,320 -221,305 -218,303 -208,283 -202,281 -200,276 -195,275 -188,266 -171,249 -140,230 -118,209 -84,156 -83,146 -78,145 -80,143 -81,144 -78,129 -83,127 -91,132 -99,134 -121,134 -130,138 -139,137 -148,140 -156,140 -167,126 -174,126 -164,121 -167,112 -174,107 -175,103 -181,98 -186,90 -196,84 -199,79 -200,82 -205,73 -209,48 -220,38 -221,23 -219,12 -222,0 -232,-11 -232,-21 -229,-22 -234,-29 -242,-56 -243,-71 -249,-84 -250,-92 -249,-95 -244,-79 -237,-68 -226,-87 -232,-71 -227,-69 -213,-35 -213,-30 -211,-23 -202,-16 -198,-2 -200,6 -198,16 -194,23 -184,32 -177,52 -171,60 -167,68 -167,76 -169,85 -167,88 -163,114 -157,115 -146,114 -139,109 -126,108 -113,103 -106,103 -98,97 -67,87 -66,81 -62,78 -46,73 -36,72 -31,64 -21,62 -17,54 -6,51 -6,37 -3,33 1,35 14,15 15,12 10,10 4,1 -12,-4 -18,-10 -21,-16 -20,-31 -43,-7 -58,-7 -64,-6 -72,-10 -71,-12 -72,-13 -68,-18 -69,-27 -71,-30 -74,-29 -77,-22 -77,-15 -83,-29 -82,-33 -83,-37 -82,-37 -95,-49 -100,-68 -104,-69 -99,-70 -100,-75 -92,-75 -90,-80 -85,-74 -80,-76 -68,-50 -58,-46 -47,-36 -36,-33 -23,-40 -17,-39 -14,-36 -11,-25 6,-20 20,-19 21,-21 30,-17 51,-19 57,-21 63,-19 81,-23 77,-23 80,-24 84,-17 88,-16 93,-6 99,-6 100,-4 105,-7 102,-3 106,2 115,5 123,0 121,6 112,10 109,9 109,11 121,23 128,26 141,21 143,16 140,13 143,10 142,8 148,8 145,9 145,11 147,11 146,14 152,13 147,17 151,25 149,35 151,40 153,41 151,41 151,43 153,43 152,48 159,72 172,93 180,114 190,126 198,142 201,153 213,161 218,157 222,148 233,146 228,145 227,143 230,134 236,133 235,123 233,122 238,98 235,95 235,94 237,96 233,79 234,71 238,69 242,70 244,63 254,59 254,53 270,36 282,18 279,19 280,17 290,13 295,3 294,-4 302,-10 304,-15 302,-16 302,-18 305,-16 305,-10 310,-11 309,-16 311,-11 312,-13 314,-12 313,-17 317,-13 317,-20 319,-14 322,-23 322,-19 325,-20 324,-17 326,-17 328,-24 326,-28 326,-34 322,-35 325,-36 325,-38 327,-31 331,-27 336,-32 341,-27 346,-14 349,-10 355,-5 354,-8 356,-4 358,-7 360,-1 361,-4 366,-3 365,-2 370,1 369,4 365,3 371,8 371,3 381,21 381,40 385,33 386,40 387,36 389,40 391,40 392,36 394,40 397,34 402,30 399,26 403,29 406,25 405,17 409,20 412,26 416,24 416,31 421,44 424,46 427,56 427,53 433,61 437,78 440,78 438,91 440,98 442,96 440,114 441,120 444,118 455,127 457,127 459,132 467,139 476,164 483,171 484,176 511,189 516,186 516,184 520,185 513,173 508,169 505,148 501,142 479,128 474,129 467,127 463,123 464,120 468,126 463,114 459,111 456,103 450,105 446,93 451,69 448,55 454,51 458,51 459,61 468,58 478,61 486,68 488,74 491,71 494,73 493,77 500,75 510,79 511,97 514,96 517,89 524,83 519,77 526,80 527,79 521,73 527,76 528,72 525,71 528,70 526,69 529,68 529,65 533,67 548,50 549,42 547,33 548,32 549,33 539,9 526,-4 512,-10 500,-17 502,-17 501,-20 492,-25 489,-29 489,-41 493,-47 492,-56 497,-57 501,-66 507,-71 506,-74 510,-72 513,-72 514,-71 518,-74 517,-75 522,-74 521,-67 526,-60 530,-62 531,-65 526,-69 527,-75 529,-74 532,-79 537,-82 539,-87 543,-87 543,-90 546,-89 549,-92 548,-96 550,-95 553,-98 547,-105 548,-108 556,-104 555,-102 559,-102 558,-105 561,-106 561,-109 563,-109 565,-112 569,-113 577,-120 577,-130 580,-133 581,-132 584,-143 581,-144 588,-150 587,-158 590,-160 588,-162 592,-164 588,-171 586,-169 584,-170 587,-171 589,-176 584,-180 585,-182 587,-179 588,-180 589,-192 586,-200 588,-205 592,-207 588,-211 588,-215 585,-216 587,-219 589,-219 586,-224 583,-221 586,-228 576,-229 572,-223 570,-225 568,-222 573,-228 577,-239 576,-240 561,-245 556,-241 558,-245 571,-247 570,-250 557,-253 555,-257 542,-268 530,-269 530,-287 528,-289 531,-288 532,-290 530,-296 535,-306 539,-307 537,-314 530,-310 521,-309 518,-305 518,-297 515,-294 511,-295 506,-302 498,-299 494,-300 490,-308 498,-315 497,-323 501,-333 501,-344 505,-346 504,-348 511,-345 512,-330 513,-328 517,-331 518,-327 515,-323 517,-321 522,-339 529,-351 534,-348 534,-351 539,-351 544,-343 547,-344 545,-340 546,-333 550,-335 550,-333 554,-332 555,-337 559,-337 559,-340 562,-340 571,-333 571,-331 567,-331 567,-327 570,-328 578,-320 580,-310 584,-307 585,-308 584,-305 589,-302 590,-311 593,-308 591,-313 594,-313 592,-316 594,-319 598,-319 596,-322 600,-326 600,-330 596,-339 595,-338 584,-350 566,-359 555,-359 552,-366 555,-375 556,-390 548,-399 547,-406 549,-411 545,-414 548,-416 546,-426 547,-428 548,-425 548,-430 552,-425 559,-429 561,-449 550,-486 532,-525 516,-542 507,-547 494,-564 490,-564 486,-568 481,-567 483,-568 481,-572 464,-570 460,-564 465,-561 468,-557 468,-555 464,-560 466,-554 464,-550 461,-556 458,-555 457,-558 456,-554 460,-552 459,-549 450,-556 447,-551 443,-549 441,-550 436,-573 429,-584 424,-599 419,-605 412,-620 416,-637 420,-638 417,-643 421,-647 421,-652 424,-654 420,-655 421,-657 419,-658 418,-661 423,-666 423,-665 423,-670 428,-673 429,-666 433,-666 432,-673 434,-675 430,-680 433,-683 433,-690 429,-690 427,-686 423,-688 402,-708 398,-714 396,-724 399,-725ZM-56,-263 -49,-260 -46,-261 -42,-260 -42,-252 -45,-246 -42,-243 -56,-244 -60,-239 -56,-235 -65,-236 -66,-233 -62,-231 -59,-220 -48,-214 -50,-205 -47,-197 -46,-206 -39,-207 -31,-194 -35,-192 -35,-191 -39,-190 -47,-195 -49,-186 -48,-184 -47,-181 -47,-183 -43,-182 -42,-178 -45,-179 -46,-175 -41,-174 -40,-172 -39,-148 -56,-146 -65,-148 -74,-156 -83,-160 -82,-176 -81,-175 -79,-178 -76,-188 -69,-188 -76,-194 -89,-216 -91,-221 -88,-230 -90,-226 -90,-233 -95,-238 -89,-245 -87,-250 -86,-249 -77,-251 -77,-254 -71,-258ZM430,-724 451,-703 453,-693 458,-693 467,-684 476,-678 492,-671 547,-657 537,-672 530,-678 521,-681 523,-682 519,-690 521,-692 511,-694 506,-698 501,-704 502,-710 499,-715 488,-715 474,-725Z", "M-116,170 -105,154 -104,134M-116,170 -152,202 -167,202 -176,207 -187,210M-214,-117 -219,-119 -221,-112 -219,-111 -223,-107 -217,-107M-211,-121 -209,-128M-222,-150 -233,-153M176,-146 178,-147 183,-137 189,-135 187,-131 190,-125M170,-141 167,-136 159,-132 155,-133M324,-87 332,-91 337,-102 342,-104 347,-113 355,-112 361,-118 363,-117 363,-113 365,-115 367,-112 365,-107 376,-108M567,-359 567,-354 561,-348 562,-340M-628,-221 -633,-216 -638,-219 -643,-218 -649,-226 -655,-228 -657,-225 -663,-221 -667,-222 -678,-210 -685,-209 -691,-205 -698,-205 -710,-191 -720,-184 -739,-198M-253,196 -255,187 -260,185M324,-87 323,-89 319,-90 317,-88 310,-88M-244,-353 -238,-355 -231,-353 -220,-347 -217,-343 -213,-343 -210,-340 -207,-342 -206,-339 -200,-338 -198,-335 -195,-341 -187,-342M-209,-128 -201,-136 -202,-141 -205,-141M181,-224 180,-230 182,-232 181,-234 184,-236 178,-246 177,-253 172,-254 185,-262 192,-261 192,-264 189,-265 189,-284 204,-284 208,-287 205,-302 211,-306 211,-312 214,-313M-233,-379 -228,-377 -219,-378 -218,-376 -218,-378 -214,-383 -206,-386 -208,-387 -205,-390M402,-414 409,-392 411,-390 415,-389 418,-395 424,-395 424,-400 428,-404 442,-401 447,-397 440,-393 435,-385 433,-385 434,-382 429,-378 431,-371 430,-365 423,-360 421,-349 408,-345 409,-336 417,-331 413,-323 413,-315 407,-307 389,-296 380,-282 376,-281 375,-283 370,-279 356,-278 349,-280 309,-266 294,-280 288,-279 277,-283 256,-279 253,-282 253,-288 248,-298 238,-306 231,-305 221,-309 217,-315M-324,-352 -328,-362 -326,-373 -326,-371 -308,-372 -307,-374 -305,-370M-192,-409 -197,-411 -202,-419 -208,-419M-192,-409 -190,-405 -194,-401 -192,-397 -194,-392M-237,-407 -229,-408 -218,-402 -212,-402 -205,-390M-160,-541 -162,-542 -167,-536 -172,-541 -178,-536 -179,-538 -182,-538 -199,-525 -204,-525 -211,-518 -220,-513 -219,-510 -221,-507 -228,-509 -233,-507 -247,-489 -247,-482 -252,-481 -258,-472 -265,-469 -270,-463 -271,-466 -274,-465M-160,-541 -154,-542 -155,-535 -152,-532 -149,-533 -146,-529 -140,-532 -135,-538 -126,-540 -123,-533 -127,-527M503,76 507,74 508,69 515,65 520,66 514,57 520,55 519,52 530,43 527,30 522,22 523,15M-368,-385 -365,-388 -365,-393M-379,-417 -380,-412 -378,-411 -378,-404 -375,-402 -378,-399 -372,-398 -375,-394 -371,-388M-365,-393 -368,-392 -371,-388M-101,-209 -107,-213 -106,-216 -112,-220 -121,-219 -121,-221 -129,-227 -138,-229 -145,-233 -151,-233M-313,-244 -315,-250 -311,-257M-311,-257 -312,-265M-142,-210 -135,-208 -132,-209 -127,-203M435,-44 438,-40 443,-42 437,-53 438,-56 442,-56M132,-185 134,-187 134,-192 141,-196 140,-198 146,-200 148,-197 153,-198 157,-206 167,-209 169,-213 182,-223 181,-224M-127,-203 -114,-203M181,-224 171,-229 153,-228 140,-225 130,-228 125,-224 126,-218 111,-220 107,-219 105,-213M-315,-435 -316,-432 -310,-428M-458,-165 -449,-168 -447,-176 -444,-178 -430,-182 -427,-190M-114,-203 -109,-198 -111,-195 -107,-191 -111,-188 -103,-183 -104,-176M-118,-186 -109,-183 -107,-176M-294,-304 -287,-303 -275,-314 -266,-316M108,-191 114,-191 125,-199 117,-201 112,-206 110,-201 100,-204 107,-213 105,-213M-287,-344 -285,-342 -282,-343 -282,-338 -280,-337 -277,-338 -268,-335 -263,-329M-394,-497 -405,-495 -405,-490 -400,-489 -401,-485 -399,-483M-287,-344 -286,-349 -291,-354 -290,-356 -295,-359 -295,-357 -298,-357 -299,-361 -297,-364 -299,-364 -303,-371 -305,-370M108,-191 104,-187 99,-190 96,-188 94,-186 94,-182 105,-183 108,-181 113,-184 116,-181 120,-181 132,-185M-326,-235 -324,-233 -322,-237 -319,-237 -313,-244M-292,406 -295,405 -299,400 -295,396 -295,389 -289,387 -292,384 -290,373 -292,370 -287,366 -295,352M-269,-323 -263,-329M-765,22 -753,15 -747,7M-379,129 -378,133 -372,136 -369,141 -369,145 -358,157 -357,164 -350,169 -349,175M-170,132 -166,127M-170,132 -183,131 -182,123 -175,115M-334,290 -334,312 -326,322 -320,336M-175,115 -171,117 -167,113M-324,-352 -324,-349 -320,-347 -315,-350 -304,-340M-143,-160 -139,-162 -127,-160 -126,-156 -122,-158M-320,-324 -316,-324 -312,-329 -313,-332 -308,-330 -306,-333M-388,-346 -383,-343 -375,-346 -375,-337 -369,-343 -365,-338 -363,-341 -361,-340 -359,-343M-359,-343 -363,-348M-122,-158 -122,-164 -126,-167 -123,-171 -125,-183 -122,-183 -119,-187 -118,-185M-233,-379 -233,-382 -236,-385M-320,336 -317,341 -295,352M-335,-421 -341,-415 -343,-416 -343,-412 -347,-409 -353,-410 -355,-406 -360,-403 -361,-400M-732,28 -729,29 -725,24 -726,18 -720,21 -721,15 -719,12 -718,7 -721,5 -719,-2 -716,-3M-399,-321 -395,-325 -399,-330 -395,-334 -396,-338 -391,-340 -391,-345 -388,-346M-127,-527 -130,-527 -129,-525 -132,-519 -130,-511 -137,-505 -139,-491 -141,-490 -145,-483 -144,-473 -149,-470 -145,-458 -150,-453 -176,-439M-115,-532 -117,-530 -119,-532 -127,-527M-33,9 -30,-4 -25,-5 -27,-8 -26,-14 -24,-15 -24,-13 -20,-16M-83,-207 -90,-200 -94,-201 -101,-209M-101,-209 -103,-206 -99,-202 -101,-200 -111,-205 -114,-203M-740,-50 -738,-57 -741,-70 -738,-77 -737,-86M-1175,-237 -1164,-247 -1158,-250M-617,92 -609,59 -606,60 -600,52 -597,50 -596,46 -594,46 -592,38 -594,33 -591,30M-521,261 -524,258 -534,263M-319,-319 -327,-318 -333,-311 -337,-313 -337,-316 -340,-315 -345,-318M-305,-306 -313,-307 -319,-319M-294,-304 -298,-306 -305,-306M-383,441 -372,463 -360,470 -358,475 -354,476 -354,482 -349,488 -337,492 -337,494 -333,497M176,-146 166,-147M-252,-239 -260,-242 -266,-240M483,66 472,46 474,45 479,34 495,28 498,29 500,27M299,-76 298,-74 299,-72 307,-71 314,-74 330,-78 329,-83 324,-85 324,-87M518,188 515,186 512,190M465,136 466,133 475,136 477,143 482,139 485,139 487,133M-361,-400 -361,-395 -365,-393M-478,50 -481,41M-115,-66 -109,-76 -101,-75M290,-80 294,-84 296,-83 299,-76M757,263 760,263 761,259M767,254 767,255 769,254 767,258 769,261M632,107 635,113 633,113 631,107M578,162 579,167 590,174 596,169 604,167 611,158 616,157 624,158 627,155 633,153 636,145 635,141 638,137 637,132 640,129 639,117 641,111 664,105M-359,-343 -356,-340 -353,-341 -346,-339 -346,-334 -338,-328M-338,-328 -342,-326 -341,-325 -343,-323 -344,-318M-338,270 -337,269 -330,272 -328,271 -327,267 -320,268M349,-24 351,-17 348,-17 347,-15 350,-10M-449,-334 -452,-340 -454,-339 -461,-346 -465,-352 -463,-354 -464,-358M-448,-332 -446,-329 -438,-325M147,-162 149,-164 146,-166 144,-175 135,-176 132,-185M147,-162 142,-160 144,-159M-313,-244 -308,-243 -295,-244M-302,-258 -311,-257M-296,-256 -302,-258M-296,-256 -292,-262 -287,-264 -289,-272 -284,-277M-295,-244 -293,-248 -296,-256M-325,-270 -329,-276M-309,-268 -303,-271 -299,-262 -302,-258M-314,-279 -309,-268M-1175,-291 -1170,-300 -1165,-302M-160,-541 -155,-525 -158,-520 -160,-512 -164,-509 -167,-499M-367,-413 -370,-412 -372,-416M-361,-400 -362,-402 -359,-404 -361,-411 -367,-413M-368,-385 -368,-381 -360,-373 -369,-367 -373,-361M-361,-353 -365,-359 -367,-358 -373,-361M-388,-346 -386,-352 -393,-353 -378,-362 -373,-361M-550,-320 -546,-326 -539,-329 -540,-334 -533,-338 -532,-347 -527,-346 -517,-358 -508,-360 -507,-366 -518,-373 -516,-377 -521,-378M-324,-352 -326,-349 -328,-351 -335,-348 -338,-341 -342,-346 -351,-346 -354,-350 -358,-348 -358,-351 -361,-353M-320,-324 -322,-322 -330,-325 -333,-324 -338,-328M-325,-270 -322,-275 -317,-277 -316,-279 -314,-279M-314,-279 -312,-279 -312,-283 -309,-283 -311,-288 -307,-293 -322,-304 -328,-304 -331,-307 -334,-303 -329,-277M-309,-294 -307,-296 -305,-296 -307,-299 -305,-306M-304,-340 -302,-342 -297,-341 -287,-344M-306,-333 -304,-340M-306,-333 -303,-329 -296,-326 -295,-328 -286,-326 -280,-329 -269,-323M-305,-370 -302,-374 -301,-381 -296,-388 -297,-394 -294,-396 -290,-404M-266,-316 -269,-323M-241,-257 -251,-265 -265,-263 -285,-272 -283,-274 -284,-277M-294,-304 -292,-298 -293,-295 -289,-290 -292,-287M-295,-244 -282,-243 -277,-237 -271,-236 -267,-240 -265,-236 -272,-230M-312,-265 -315,-265 -315,-268 -320,-264 -321,-260M-238,-311 -236,-309 -233,-293 -238,-276M-266,-316 -263,-317 -254,-312 -252,-309 -238,-311M-263,-329 -261,-328 -260,-335 -246,-341 -244,-353M-242,-400 -233,-393 -236,-385M-187,-342 -187,-353 -185,-354 -181,-352 -176,-354 -176,-358 -181,-360 -179,-362 -183,-373 -179,-381 -182,-385 -188,-385 -187,-388 -194,-392M-187,-342 -173,-341 -170,-333 -172,-333 -173,-328 -167,-326 -166,-316 -159,-313 -153,-314 -150,-307 -148,-309 -136,-301 -137,-297 -140,-295 -138,-293 -142,-291 -140,-287 -142,-283 -149,-283 -154,-281 -156,-276M-127,-203 -125,-198 -127,-192 -122,-190 -118,-186M217,-315 219,-319 227,-323 229,-330 242,-344 248,-343 256,-345 261,-340 271,-344 281,-345 284,-353 277,-360 278,-374 287,-373 303,-376 309,-368 318,-368 323,-370 329,-377 339,-380 344,-379 349,-381 351,-378 357,-377 372,-383 382,-395 385,-409 395,-409 398,-414 402,-414M402,-414 412,-416 415,-428 412,-431 406,-454 401,-458 397,-456 396,-458 396,-466 407,-481 416,-482 421,-485 426,-485 458,-469 461,-465 466,-465 469,-469 473,-469 475,-472 483,-471 485,-472 499,-464 506,-473 505,-480 508,-489 511,-490 517,-486 518,-479 528,-467 535,-452 535,-450 526,-446 526,-437 542,-424 545,-418 543,-413 546,-412M546,-412 538,-412 541,-406 540,-403 541,-397 536,-392 541,-389 542,-386 534,-382 531,-383 532,-369 529,-359 529,-351M108,-191 103,-192 105,-196 102,-199 97,-194 93,-195 93,-189 88,-188 91,-188 87,-181 81,-181 78,-180 78,-177 85,-174 85,-169 88,-166 84,-154M-203,-156 -201,-155 -196,-158 -194,-164 -188,-161 -180,-163 -171,-159 -158,-162 -144,-162 -143,-160M-217,-107 -226,-87M-214,-117 -217,-107M290,-80 280,-78 275,-80 273,-77 270,-79 269,-76 265,-79 260,-79 260,-82 256,-81 250,-84 248,-87 243,-86 226,-96 220,-95 218,-91 217,-92M376,-108 377,-105 374,-99 378,-95 373,-96 368,-94 361,-83 362,-77 359,-67 361,-65 359,-50 351,-50 353,-42 352,-34 354,-28 353,-25 350,-26 349,-24M429,-26 423,-25 424,-22 420,-20 419,-16 410,-13 411,1 407,3 410,5 412,10 422,18 426,24 429,23 426,28 428,36 424,39 425,41 438,53 440,61 448,75 441,90 442,96M466,-10 467,-14 474,-15 485,-8 489,3 500,10 502,23 500,27M429,-26 431,-28 434,-26 436,-19 443,-21 445,-14 446,3 449,3 456,-8 463,-5 466,-9 466,-10M435,-44 432,-39 433,-34 429,-31 429,-26M376,-108 377,-112 383,-110 387,-103 391,-105 394,-96 397,-85 391,-76 390,-70 393,-64 393,-60 404,-66 404,-63 408,-55 415,-55 414,-44 422,-45 426,-40 431,-41 434,-46 435,-44M442,-56 450,-50 451,-52 453,-51 453,-46 457,-42 463,-42 467,-46 473,-45 471,-42 478,-39 476,-33 471,-31 470,-27 485,-23 486,-20 505,-8 508,-3 510,-4 517,-1 515,3 522,8 523,15M-348,177 -369,170 -375,174 -383,172 -393,174 -399,172 -405,178 -425,170 -429,164 -436,159 -447,166 -449,176M-320,268 -322,274 -318,276 -318,279 -328,290 -334,290M-338,270 -335,274 -334,290M-330,255 -335,259 -336,264 -339,266 -338,270M-260,185 -265,171 -273,160 -283,154 -279,149 -270,149 -269,138M-389,100 -393,98 -401,100 -403,104 -420,114 -435,113 -434,117 -441,122 -451,121 -462,123 -464,119 -471,122 -476,120M-510,178 -529,172 -532,173M-543,247 -538,243 -534,246 -533,242 -537,235 -536,229 -526,231 -526,226 -524,225 -520,232 -515,234 -511,232 -509,237 -504,230 -501,215 -507,209 -506,202 -499,197 -501,190 -512,189 -510,178M-476,120 -475,117 -478,107 -487,90 -484,87 -469,91 -473,82 -470,68 -471,59 -474,52 -478,50M-478,50 -478,59 -474,63 -476,70 -485,73 -490,78 -502,97 -509,101 -517,112 -516,114 -524,120 -530,111 -532,113 -535,110 -540,112 -550,120 -558,133M-591,30 -588,20 -583,16 -580,10 -573,9 -564,11 -557,16 -552,27 -542,26 -534,34 -525,39 -520,35 -515,35 -505,38 -495,45 -489,42 -481,41M-634,90 -639,77 -633,59 -635,53 -631,46 -634,43 -630,34 -633,27 -631,22M-664,31 -667,48 -671,50 -680,64 -679,83 -680,85 -683,85M-690,6 -682,-11 -671,-13 -670,-18 -667,-18 -667,-23 -664,-24 -662,-24 -659,-20 -656,-20 -654,-24 -651,-23 -645,-28 -640,-25 -638,-28 -623,-30 -614,-24M-664,31 -666,31 -668,23 -674,20 -681,21 -684,19 -690,6M-732,28 -732,37 -737,41 -730,48 -730,52 -727,56 -733,75M-732,28 -733,26 -737,30 -740,30 -742,25 -739,13 -741,9 -747,7M-690,6 -698,5 -696,-2 -699,-1 -701,-3 -702,1 -705,0 -706,2 -710,-4 -716,-3M-783,-52 -777,-57 -767,-54 -766,-62 -763,-62 -762,-67M-740,-50 -742,-48 -741,-45 -737,-45 -736,-40 -730,-41 -726,-36 -721,-37 -720,-40 -717,-37 -718,-27 -715,-21 -720,-18 -716,-16 -718,-9 -716,-3M523,15 518,21 512,20 508,25 510,29 502,29 500,27M621,114 629,119 630,114 628,110 631,107M-50,-204 -45,-207 -36,-209 -30,-205 -25,-197 -21,-197M-21,-197 -12,-197 -12,-203 -9,-206 -5,-207 -3,-210 1,-208 -2,-212 1,-213 8,-208 13,-207 15,-203 14,-198 30,-195 35,-183 47,-174 64,-165 72,-163 72,-155M-72,-256 -77,-259 -77,-261 -74,-261 -79,-272 -85,-273 -86,-279 -89,-281 -85,-289 -86,-295 -80,-302 -75,-296 -71,-296 -72,-304 -59,-310 -55,-315 -51,-312 -44,-314 -42,-311 -37,-311 -28,-300 -27,-305 -20,-300 -14,-305 -7,-304 -4,-306 0,-305 8,-299 12,-303 19,-302 22,-304 23,-309 12,-315 18,-320 17,-324 18,-327 26,-328 19,-330 22,-333 18,-334 19,-339 24,-338 45,-343 48,-347 65,-352 65,-354 70,-357 78,-356 82,-358 86,-350 86,-346 93,-348 96,-344 97,-346 101,-345 104,-347 102,-342 103,-340 106,-342 110,-341 116,-349 124,-355 123,-349 134,-343 156,-319 160,-325 163,-325 163,-322 165,-323 167,-321 174,-322 179,-326 184,-325 189,-320 194,-319 197,-315 204,-315 207,-319 207,-317 214,-313M-229,-108 -227,-86M-276,198 -271,194M-187,210 -195,210 -199,206 -210,209 -214,213 -217,213 -230,210 -243,200 -252,198 -253,196M-405,437 -435,438 -456,433 -463,427 -513,420 -523,414 -530,416 -539,415M-383,441 -363,445 -353,433 -343,430 -342,424 -335,421 -325,421M-405,437 -389,437 -383,441M-311,501 -299,489 -298,482 -293,474 -297,462 -294,455 -295,436 -315,427 -324,426 -325,421M-532,276 -521,276 -484,284 -481,288 -479,301 -472,313 -452,315 -449,305 -445,304 -437,305 -437,309 -423,311 -424,337 -419,347 -419,357 -401,359 -399,357M-784,-96 -774,-89 -768,-89 -764,-81 -760,-79 -760,-76 -766,-79 -771,-87 -773,-85 -778,-88 -780,-85 -789,-90M-614,-24 -616,-19 -616,-12 -610,-1 -612,-2 -614,2 -609,10 -603,11 -603,15 -605,16 -603,22M-449,176 -450,174 -454,175 -461,171 -471,171 -478,185M-478,185 -480,192 -483,188 -496,181 -510,178M-476,120 -490,135 -489,138 -490,153 -487,158 -487,163 -478,177 -478,185M-276,198 -282,202 -287,200 -297,203 -301,199 -303,200 -308,198 -312,201M-521,261 -529,265 -529,272 -532,272M-301,542 -301,525 -311,501M-292,406 -327,414 -325,421M-272,379 -276,380 -279,385 -277,399 -269,406 -261,418 -262,431 -267,432 -269,437 -268,443 -270,442 -270,440 -280,428 -277,422 -277,414 -279,411 -287,412 -292,406M-330,255 -324,230 -308,218 -309,216 -314,213 -312,201M-236,88 -236,78 -229,65 -227,57 -223,57 -209,49M-175,115 -190,95 -197,90 -207,89 -209,87 -216,89 -221,83 -225,91 -228,87 -236,88M-192,-409 -188,-411 -186,-422 -179,-428M149,-112 159,-108M-236,-385 -254,-394M-97,-59 -105,-59 -107,-64 -115,-66M-122,-158 -118,-144 -110,-141 -113,-139 -112,-134 -119,-128 -120,-122 -115,-115 -115,-110 -104,-103 -100,-95 -102,-87 -99,-86 -100,-80 -95,-74M26,-134 24,-145 17,-145 8,-155 -1,-157 -9,-160 -11,-163 -27,-161 -33,-155 -40,-154M933,88 941,138 948,190M-458,-165 -460,-164 -461,-151 -470,-125 -478,-118 -477,-98 -466,-90 -465,-79M-762,-67 -776,-75 -781,-75 -792,-80M-740,-50 -751,-55 -756,-60 -756,-62 -762,-67M-622,27 -631,22M-744,-190 -740,-196 -706,-172 -697,-190 -690,-193 -684,-191 -667,-221 -639,-202 -631,-217M-631,-217 -612,-169M-628,-221 -621,-233 -609,-235 -602,-235 -598,-232 -596,-234 -587,-230 -579,-233 -566,-232 -562,-241 -555,-239 -552,-240 -539,-233M-737,-86 -741,-102 -741,-108 -745,-112 -748,-123 -764,-132 -771,-125M-612,-169 -627,-179 -655,-104 -664,-72 -663,-67 -668,-58 -704,-77 -704,-80 -706,-78 -719,-85 -722,-82 -725,-92 -729,-91 -733,-85 -736,-84 -737,-86M-557,-58 -566,-59 -568,-62 -564,-70 -576,-83 -579,-91 -578,-94 -612,-169M-557,-58 -540,-55 -518,-65 -465,-79M-458,-165 -453,-187 -457,-195 -457,-213 -456,-216 -446,-220 -442,-225 -437,-240 -431,-243M-358,4 -426,-64 -437,-63M-342,-22 -347,0 -357,-2 -358,4M-312,-131 -316,-128 -317,-121 -321,-116 -321,-104 -342,-22M-389,100 -387,95 -391,91 -391,78 -396,75 -391,70 -391,64 -386,61 -386,56 -379,51 -378,46 -376,45 -367,47 -358,4M-342,-22 -280,-9 -276,-11 -277,-8 -221,1M-187,210 -198,222 -200,264 -194,274M-170,132 -173,137 -172,141 -160,156 -127,169 -116,170M-320,336 -342,337 -342,340 -348,344 -345,360 -348,372 -340,382 -336,383 -335,381 -332,380 -332,395 -335,393 -341,393 -348,383 -358,378 -362,370 -366,374 -376,372 -383,368 -384,363 -395,364 -395,361 -399,357M-405,437 -420,423 -421,419 -422,380 -399,382 -399,357M-281,257 -279,244 -273,235 -269,233 -266,227 -267,218 -271,210 -271,205 -276,198M-281,257 -239,285 -239,290 -221,305M-532,173 -547,169 -549,167M-532,173 -534,187 -553,182M-383,441 -395,442 -402,447 -407,441 -432,442 -430,486 -441,485 -438,518M-438,519 -432,563 -437,565 -441,569 -453,567 -460,564 -462,559 -466,556 -472,563M-622,27 -625,34 -621,41 -621,54 -628,80 -627,89 -629,90M-167,72 -163,69 -162,61 -159,60 -154,62 -141,63 -124,66 -120,70 -108,57 -99,53 -68,50M-68,50 -57,76M-33,9 -29,17 -36,40 -68,50M-33,9 -60,6 -69,-9M-143,-160 -154,-153 -155,-145 -160,-132 -182,-123M-211,-121 -203,-114 -182,-123M-181,-109 -180,-110 -182,-111 -182,-123M-226,-84 -216,-81 -208,-87 -201,-87 -195,-92 -203,-105 -181,-109M-115,-66 -133,-69 -156,-93 -170,-105 -181,-109M32,-18 34,-30 40,-34 47,-35 48,-40 43,-41 43,-52 34,-56 24,-70M24,-70 33,-82 31,-87 23,-88 20,-105 23,-110 20,-112 19,-117 23,-120 21,-122 25,-126 26,-134M137,-157 144,-159M24,-70 39,-65 55,-66 76,-72 76,-83 80,-88 86,-88 89,-89 87,-91 92,-95 99,-93 103,-97 104,-109 111,-113 106,-121 117,-122 115,-127 121,-135 116,-145 124,-153 137,-157M105,-213 91,-203 87,-193 84,-193 81,-199 70,-198 68,-207 64,-207 64,-218 61,-216 53,-225 50,-223 29,-222 21,-232 1,-244 -20,-238 -21,-197M-481,41 -481,33 -467,20 -452,10 -440,-24 -437,-29 -441,-45 -437,-63M-465,-79 -451,-70 -446,-61 -437,-63M-614,-24 -606,-22 -602,-24 -579,-15 -575,-18 -566,-32 -557,-58M-631,22 -634,20 -638,22 -660,11 -663,16 -664,31M-775,-17 -772,-16 -762,-23 -750,-18 -747,-6 -748,3 -752,7 -747,7M-319,253 -326,257 -330,255M-319,253 -316,259 -316,266 -317,268 -320,268M-281,257 -319,253M-238,-311 -231,-311 -221,-302 -223,-297 -219,-283 -228,-286 -230,-281 -238,-276M84,-154 86,-152 94,-157 97,-155 99,-160 105,-161 104,-165 110,-171 113,-170 114,-165 116,-166 116,-157 119,-152 133,-163 136,-162 136,-160 142,-163 147,-162M72,-155 84,-154M26,-134 36,-129 39,-130 42,-133 43,-137 51,-139 55,-143 57,-152 64,-154 65,-157 72,-155M349,-24 341,-43 338,-42 337,-33 334,-35 334,-34 331,-40 331,-45 336,-48 338,-56 340,-57 335,-59 313,-55 309,-65 307,-62 302,-66 301,-64 296,-66 295,-58 305,-53 300,-51 297,-43 305,-41 305,-34 310,-29 313,-17M-603,22 -602,18 -597,18 -591,30M-449,176 -457,193 -464,222 -475,228 -483,238 -485,254 -489,259 -503,268 -506,266 -506,260 -514,260 -515,263 -518,264 -521,261M-329,588 -326,579 -335,571 -345,575 -351,582 -346,591 -342,594 -338,595 -335,589M-333,497 -311,501M-438,519 -432,524 -427,533 -427,544 -416,545 -406,538 -402,528 -382,536 -375,535 -370,524 -365,523 -360,519 -358,511 -351,507 -346,502 -333,497M-272,379 -261,379 -256,382 -249,381 -244,383 -238,379 -231,381 -221,378 -208,372M-194,-392 -199,-390 -205,-390M-238,-276 -234,-273 -229,-273 -227,-271M-292,-287 -288,-281 -283,-281 -285,-279 -284,-277M-298,553 -289,553M-272,379 -276,373 -277,361 -282,355 -284,356M503,-67 500,-68 496,-66 488,-68 485,-73 486,-77 476,-76 469,-78 466,-70 460,-68 459,-64 455,-66 455,-63 453,-65 450,-60 444,-62 442,-56M110,-187 109,-187 108,-190 110,-189M616,-518 611,-520 606,-519 601,-526 595,-530M-539,-233 -535,-236 -536,-243 -526,-265 -527,-271M-324,128 -319,127 -317,124 -312,122 -305,130 -300,130 -285,117 -285,110 -287,106 -280,107 -280,105 -275,106 -278,122 -270,130 -271,137 -269,138M-379,129 -374,127 -366,112 -357,112 -350,125 -337,126M-337,126 -335,129 -327,131 -324,128M-284,356 -295,352M-194,-273 -192,-273 -185,-266M170,-141 166,-147M170,-141 176,-146M193,-123 195,-123 197,-118 195,-115M195,-115 192,-113 190,-115 187,-115 189,-111M192,-107 194,-101M194,-101 196,-103 199,-100M208,-95 217,-92M310,-88 309,-90 305,-88M305,-88 300,-80M159,-108 152,-100 155,-92 148,-85 148,-81 144,-79 141,-68 136,-64 132,-55 122,-51 118,-55 110,-44 110,-40 117,-37 117,-31 123,-28 128,-15 115,-11 105,-12 105,-8 99,-6M-172,-262 -174,-255M155,-133 146,-134 142,-129 143,-125 146,-125 144,-122 146,-119 145,-116 149,-112M-244,-353 -242,-358 -243,-362 -236,-366 -233,-379M-269,138 -265,125 -262,123 -260,125 -258,124 -255,113 -248,105 -243,104 -236,88M-603,22 -609,26 -615,24 -622,27M-301,542 -307,540 -309,541 -313,547 -313,551 -305,558 -299,558 -299,552 -298,553M-298,553 -301,542M166,-147 164,-149 160,-148 158,-150 158,-154M-349,175 -340,187 -334,186 -329,188 -324,187 -312,201M-389,100 -382,114 -385,126 -379,129M-118,-186 -113,-178 -107,-176M-104,-176 -90,-183 -88,-180 -90,-178 -88,-175 -91,-174 -86,-168 -84,-168M217,-92 212,-86 210,-75 239,-65 244,-65 252,-68 264,-62 269,-63 270,-61 292,-63 293,-67 290,-72 290,-80M158,-154 151,-159 144,-159"]};
 function updateProgress(){var d=new Date(),ds=new Date(d.getFullYear(),d.getMonth(),d.getDate()),de=new Date(d.getFullYear(),d.getMonth(),d.getDate()+1),ms=new Date(d.getFullYear(),d.getMonth(),1),me=new Date(d.getFullYear(),d.getMonth()+1,1),ys=new Date(d.getFullYear(),0,1),ye=new Date(d.getFullYear()+1,0,1);[['day',(d-ds)/(de-ds)*100],['month',(d-ms)/(me-ms)*100]].forEach(function(v){var id=v[0],p=v[1],arc=document.getElementById(id+'Arc');if(!arc)return;arc.setAttribute('stroke-dasharray',(2*Math.PI*48*p/100)+' '+(2*Math.PI*48));document.getElementById(id+'Pct').textContent=p.toFixed(1)+'%';document.getElementById(id+'Left').textContent=(100-p).toFixed(1)+'% left'});var yf=document.getElementById('yearFill');if(yf){var y=(d-ys)/(ye-ys)*100;yf.style.width=y+'%';document.getElementById('yearCheck').style.left=y+'%';document.getElementById('yearPct').textContent=d.getFullYear()+' · '+y.toFixed(1)+'% elapsed';document.getElementById('yearLeft').textContent=(100-y).toFixed(1)+'% left';document.getElementById('yearEnd').textContent='1 Jan '+(d.getFullYear()+1)}var n=document.querySelector('.current-line');if(n)n.style.left=(d-ds)/(de-ds)*100+'%';}
 var habitState={start:'',marks:{},hijri:false}, habitBusy=false, trackerDirty=false;
 var calendarMonth=new Date();calendarMonth=new Date(calendarMonth.getFullYear(),calendarMonth.getMonth(),1);
@@ -482,7 +1043,7 @@ function monthStats(d){var blue=0,red=0,assumed=0;for(var i=1;i<=monthDays(d);i+
 function pct(v){return v===null?'—':v.toFixed(1)+'%'}
 function renderTracker(){trackerDirty=false;var g=add(content,'div',undefined,'tracker-grid');var now=new Date(),current=new Date(now.getFullYear(),now.getMonth(),1),last=new Date(now.getFullYear(),now.getMonth()-1,1),a=monthStats(current),b=monthStats(last);var summary=card(g,'Habit tracker','tracker-summary');var metrics=add(summary,'div',undefined,'tracker-metrics');[[current.toLocaleDateString('en-GB',{month:'short',year:'numeric'}),a],[last.toLocaleDateString('en-GB',{month:'short',year:'numeric'}),b]].forEach(function(v){var m=add(metrics,'div',undefined,'tracker-metric');add(m,'div',v[0],'muted');add(m,'div',pct(v[1].rate),'big-value');add(m,'div',v[1].blue+' met · '+v[1].red+' missed','note');add(m,'div',v[1].total+' counted'+(v[1].assumed?' · '+v[1].assumed+' default blue':''),'note')});var delta=a.rate===null||b.rate===null?null:a.rate-b.rate;add(summary,'div',delta===null?'Import last month to compare.':(delta>0?'+':'')+delta.toFixed(1)+' percentage points vs last month',delta===null?'note':delta>=0?'success tracker-delta':'error tracker-delta');add(summary,'p','Current month to date vs recorded days last month. Past days from your tracking start default to blue; today counts only after you mark it.','note');var trend=card(g,'Six-month progress','tracker-trend');for(var i=5;i>=0;i--){var d=new Date(current.getFullYear(),current.getMonth()-i,1),st=monthStats(d),row=add(trend,'div',undefined,'trend-row');add(row,'div',d.toLocaleDateString('en-GB',{month:'short',year:'2-digit'}));var tr=add(row,'div',undefined,'trend-track');if(st.rate!==null){var fill=add(tr,'span',undefined,'trend-fill');fill.style.width=st.rate+'%'}add(row,'div',pct(st.rate),'trend-pct');}var patterns=card(g,'Missed-day patterns','tracker-pattern');var counts=[0,0,0,0,0,0,0],misses=[0,0,0,0,0,0,0],cut=new Date(now.getFullYear(),now.getMonth(),now.getDate()-89),marks=habitState.marks||{};Object.keys(marks).forEach(function(k){var d=parseDay(k);if(d>=cut&&k<=dateKey(now)){counts[d.getDay()]++;if(marks[k]==='red')misses[d.getDay()]++}});var names=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],risk=[];names.forEach(function(n,i){var r=add(patterns,'div',undefined,'pattern-row');add(r,'span',n);add(r,'span',counts[i]?misses[i]+'/'+counts[i]+' missed · '+Math.round(misses[i]/counts[i]*100)+'%':'No recorded days','muted');if(counts[i]>=3&&misses[i]>=2)risk.push({name:n,rate:misses[i]/counts[i],n:counts[i]})});risk.sort(function(x,y){return y.rate-x.rate});add(patterns,'p',risk.length?'Watch '+risk[0].name+': highest observed missed rate among weekdays with ≥3 records and ≥2 misses.':'Not enough repeated misses to identify a reliable weekday pattern.','note');add(patterns,'p','Last 90 days, explicit or imported records only. Observations, not predictions.','note');var imp=card(g,'Import previous month','tracker-import');add(imp,'p','Enter a month and all missed day numbers. Every other elapsed date in that month will be recorded blue. This replaces existing marks for that month.','note');var m=field(imp,'Month (YYYY-MM)','text','importMonth',monthKey(last));m.value=monthKey(last);var missed=field(imp,'Missed day numbers','textarea','importMissed','Example: 3, 8, 21 (blank = none)');var check=add(imp,'label',undefined,'import-confirm');var cb=add(check,'input');cb.type='checkbox';m.oninput=missed.oninput=cb.onchange=function(){trackerDirty=true};add(check,'span','Replace records for this month');var msg=add(imp,'div','','note');var btn=add(imp,'button','Import month','btn wide primary');btn.onclick=function(){if(!cb.checked){msg.textContent='Confirm replacement first.';return}var raw=missed.value.trim();if(raw&&!/^\d+(?:[\s,]+\d+)*$/.test(raw)){msg.textContent='Use day numbers separated by commas or spaces.';return}var days=raw?raw.split(/[\s,]+/).map(Number):[];trackerWrite('/api/habits/import',{month:m.value.trim(),missed:days},msg,function(){render();var n=content.querySelector('.tracker-import');if(n)add(n,'p','Month imported successfully.','success')})};}
 
-function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var hc=add(left,'div',new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),'home-tile-clock');hc.id='homeClock';var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div');svg.innerHTML='<svg class="progress-svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="24" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';add(unit,'div',i?'Month':'Day','ring-name');var leftText=add(unit,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=add(right,'div',undefined,'list-item');var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,'Weather · Muscat','home-weather');renderWeather(w);updateProgress();}
+function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div',undefined,'ring-graphic');svg.innerHTML='<svg class="progress-svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="21" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';add(unit,'div',i?'Month':'Day','ring-name');var leftText=add(unit,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=add(right,'div',undefined,'list-item');var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,null,'home-weather');renderWeather(w);updateProgress();}
 function dateKey(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)}
 function localTime(d){return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)}
 function upcoming(items){var now=Date.now();return items.filter(function(e){if(e.all_day)return e.day>=dateKey(new Date());if(!e.start)return true;var finish=new Date(e.end||e.start).getTime();return isNaN(finish)||finish>=now})}
@@ -492,18 +1053,74 @@ function renderAgenda(panel,limit){var d=data.calendar||{state:'loading'}; if(!s
 function renderTrelloLists(parent,small){var d=data.trello||{state:'loading'}; if(!statusMessage(parent,d)) return; var lists=d.lists||[]; if(!lists.length){add(parent,'p','No open lists.','empty'); return;} var board=add(parent,'div',undefined,'trello-board'); lists.slice(0,small?2:100).forEach(function(l){var col=add(board,'section',undefined,'card trello-list'); add(col,'h3',l.name+' ('+l.cards.length+')'); (l.cards||[]).slice(0,small?4:200).forEach(function(c){var row=add(col,'div',undefined,'trello-card'+(c.done?' done':'')); add(row,'div',c.name); if(c.due){add(row,'div',(c.done?'Completed · ':'Due · ')+new Date(c.due).toLocaleString(),'muted');}}); if(!(l.cards||[]).length) add(col,'p','No cards.','empty');});}
 function renderTrello(){var grid=add(content,'div',undefined,'cards'); var board=card(grid,'Trello board','span-12'); renderTrelloLists(board,false);}
 function renderAI(){var grid=add(content,'div',undefined,'cards'); var c=card(grid,'AI assistant','span-12'); add(c,'p','AI integrations not connected.','note');}
-function field(parent,label,type,id,placeholder){var wrap=add(parent,'div'); add(wrap,'div',label,'label'); var inp=document.createElement(type==='textarea'?'textarea':'input'); if(type!=='textarea') inp.type=type||'text'; inp.autocomplete='off'; inp.spellcheck=false; if(/pin/i.test(id))inp.inputMode='numeric'; inp.id=id; if(placeholder) inp.placeholder=placeholder; wrap.appendChild(inp); return inp;}
+function field(parent,label,type,id,placeholder){var wrap=add(parent,'div'); add(wrap,'label',label,'label').htmlFor=id; var inp=document.createElement(type==='textarea'?'textarea':'input'); if(type!=='textarea') inp.type=type||'text'; inp.autocomplete='off'; inp.spellcheck=false; if(/pin/i.test(id))inp.inputMode='numeric'; inp.id=id; if(placeholder) inp.placeholder=placeholder; wrap.appendChild(inp); return inp;}
 function saveJson(url,obj,cb){var xhr=new XMLHttpRequest(); xhr.open('POST',url); xhr.setRequestHeader('Content-Type','application/json'); xhr.onload=function(){try{cb(JSON.parse(xhr.responseText||'{}'),xhr.status)}catch(e){cb({ok:false,error:'Bad response'},xhr.status)}}; xhr.onerror=function(){cb({ok:false,error:'Network error'},0)}; xhr.send(JSON.stringify(obj));}
-function renderSettings(){var grid=add(content,'div',undefined,'cards'); var box=card(grid,'Settings','span-12'); add(box,'p','Change your private calendar and Trello credentials here. Secrets are not displayed back to the screen.','note'); if(!pinSet && !settingsUnlocked){ var setWrap=add(box,'div',undefined,'stack'); add(setWrap,'p','Create a PIN first to protect changes.','note'); field(setWrap,'New PIN','password','newPin','6–12 digits'); field(setWrap,'Confirm PIN','password','confirmPin','Repeat the PIN'); var status=add(setWrap,'div',''); var btn=add(setWrap,'button','Create PIN','btn wide primary'); btn.onclick=function(){var a=document.getElementById('newPin').value; var b=document.getElementById('confirmPin').value; if(!/^\d{6,12}$/.test(a)){status.textContent='PIN must contain 6–12 digits.';status.className='error';return} if(a!==b){status.textContent='PINs do not match.';status.className='error';return} saveJson('/api/settings/set-pin',{new_pin:a},function(r){if(r.ok){status.textContent='PIN saved.';status.className='success'; pinSet=true; opened(r);}else{status.textContent=r.error||'Could not save PIN.';status.className='error';}})}; return; }
+function option(box,label,key,options){
+ var row=add(box,'div',undefined,'option');add(row,'strong',label);
+ segments(row,options,pref[key],function(v){
+   pref[key]=v;
+   if(key==='radius'){radius=v;city='Muscat'}
+   if(key==='layer')layer=v;
+   applyPrefs();tick();
+   var note=document.getElementById('prefNote');
+   try{localStorage.setItem('fire_display_v7',JSON.stringify(pref));note.textContent='Saved on this browser';note.className='success'}
+   catch(e){note.textContent='Storage unavailable · Changes last until reload';note.className='error'}
+ },label)
+}
+function renderSettings(){
+ var wrap=add(content,'div',undefined,'control-room');
+ if(!settingsUnlocked){
+   var box=card(wrap,null,'gate');
+   var icon=add(box,'div',undefined,'gate-icon');
+   icon.innerHTML='<svg viewBox="0 0 32 32" stroke="currentColor" stroke-width="2.4" fill="none"><rect x="6" y="14" width="20" height="15" rx="4"/><path d="M10 14V9a6 6 0 1 1 12 0v5M16 20v4"/></svg>';
+   add(box,'h2','Settings');
+   add(box,'p',pinSet?'Unlock to change the display, weather and connections.':'Create a PIN to protect your dashboard settings.','note');
+   box.onkeydown=function(e){if(e.key==='Enter')box.querySelector('button').click()};
+   if(!pinSet && !settingsUnlocked){ var setWrap=add(box,'div',undefined,'stack');  field(setWrap,'New PIN','password','newPin','6–12 digits'); field(setWrap,'Confirm PIN','password','confirmPin','Repeat the PIN'); var status=add(setWrap,'div',''); var btn=add(setWrap,'button','Create PIN','btn wide primary'); btn.onclick=function(){var a=document.getElementById('newPin').value; var b=document.getElementById('confirmPin').value; if(!/^\d{6,12}$/.test(a)){status.textContent='PIN must contain 6–12 digits.';status.className='error';return} if(a!==b){status.textContent='PINs do not match.';status.className='error';return} saveJson('/api/settings/set-pin',{new_pin:a},function(r){if(r.ok){status.textContent='PIN saved.';status.className='success'; pinSet=true; opened(r);}else{status.textContent=r.error||'Could not save PIN.';status.className='error';}})}; return; }
  if(pinSet && !settingsUnlocked){ var unlock=add(box,'div',undefined,'stack'); field(unlock,'Enter PIN','password','unlockPin','PIN'); var status2=add(unlock,'div',''); var btn2=add(unlock,'button','Unlock settings','btn wide primary'); btn2.onclick=function(){var pin=document.getElementById('unlockPin').value; saveJson('/api/settings/unlock',{pin:pin},function(r){if(r.ok){opened(r)}else{status2.textContent=r.error||'Wrong PIN.';status2.className='error';}})}; return; }
- var forms=add(box,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(box,'div',''); var row=add(box,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary'); var lockBtn=add(row,'button','Lock settings','btn'); saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; lockBtn.onclick=function(){lockSettings(true)};
- var pinCard=card(box,'Change PIN'); field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
+
  }
- function render(){renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
- function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
- var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; var homeClock=document.getElementById('homeClock');if(homeClock)homeClock.textContent=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}); document.getElementById('clock').textContent=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}); document.getElementById('date').textContent=d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
+ var head=add(wrap,'div',undefined,'control-head');add(head,'h2','Settings');
+ var lock=button(head,'Lock settings','btn small',function(){lockSettings(true)});
+ var grid=add(wrap,'div',undefined,'controls-grid');
+ var menu=add(grid,'div',undefined,'setting-menu'),box=card(grid,null,'setting-pane');
+ var panels=['Display','Weather','Connections','PIN'];
+ panels.forEach(function(t,i){
+   var b=button(menu,undefined,section===t?'current':'',function(){
+     if(section===t)return;
+     section=t;
+     Array.prototype.forEach.call(menu.children,function(el){el.className=el===b?'current':''});
+     Array.prototype.forEach.call(box.children,function(el,j){el.hidden=j!==i})
+   });
+   add(b,'span').innerHTML=symbol(t);add(b,'b',t)
+ });
+ function pane(title,subtitle){
+   var node=add(box,'div',undefined,'subpane');node.hidden=title!==section;
+   add(node,'h2',title);add(node,'p',subtitle,'note');return node
+ }
+ var disp=pane('Display','Customize the dashboard on this browser.');
+ var toggle=[['show','Show'],['hide','Hide']];
+ option(disp,'Clock format','clock',[['auto','Device'],['12','12 h'],['24','24 h']]);
+ option(disp,'Home layout','layout',[['wide','Wider progress'],['even','Equal tiles']]);
+ option(disp,'Battery indicator','battery',toggle);
+ option(disp,'Refresh animation','motion',[['on','On'],['off','Off']]);
+ var weather=pane('Weather','Map centred on Muscat. All forecast times use Gulf Standard Time.');
+ option(weather,'Temperature','temp',[['C','°C'],['F','°F']]);
+ option(weather,'Wind speed','wind',[['km/h','km/h'],['m/s','m/s'],['mph','mph']]);
+ option(weather,'Default radius','radius',scales);
+ option(weather,'Default layer','layer',layers);
+ option(weather,'Hourly strip on Home','hours',toggle);
+ var integrations=pane('Connections','Only fill in the values you want to change. Saved credentials stay hidden.');
+ var pinCard=pane('PIN','Settings lock when you leave this screen or after five minutes.');
+ var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
+  var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
+  field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
+}
+ function render(){relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
+ function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
+ var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); document.getElementById('date').textContent=d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
  var previous='',manualBusy=false; function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
- var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{tab='Settings'}render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; tick(); render(); sync(true); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
+ var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; applyPrefs();tick(); render(); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
 })();</script></body></html>'''
 
 
@@ -562,6 +1179,9 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     result = dict(month_cache[key],state='stale') if key in month_cache else {'state':'error'}
             self._send_json(result)
+        elif re.fullmatch(r'/api/weather/(500|5000)(?:\?refresh=1)?',self.path):
+            radius = int(self.path.split('?')[0].rsplit('/',1)[1])
+            self._send_json(region_data(radius, self.path.endswith('?refresh=1')))
         elif self.path == '/api/battery':
             self._send_json(battery_data())
         elif self.path.startswith('/api/state'):
@@ -682,5 +1302,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     server = ThreadingHTTPServer(('127.0.0.1', 8080), Handler)
-    print('Fire Dashboard v6 running at http://127.0.0.1:8080', flush=True)
+    print('Fire Dashboard v7 running at http://127.0.0.1:8080', flush=True)
     server.serve_forever()
