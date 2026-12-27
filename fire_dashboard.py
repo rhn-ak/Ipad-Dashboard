@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v10. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v13. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -37,7 +37,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = 10
+DASHBOARD_VERSION = 13
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = Path('/sdcard/Download')
 ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
@@ -81,7 +81,7 @@ def update_status():
         status = {'state': 'interrupted', 'message': 'The previous update did not report completion. Check the running version before retrying.'}
     return {'version': DASHBOARD_VERSION, 'candidate': candidate, 'downloads_access': readable,
             'stable_install': Path(__file__).resolve() == ACTIVE_SCRIPT.resolve(),
-            'result': status}
+            'result': status, 'build':GH_HASH, 'remote':bool(gh.get('pending'))}
 
 
 def _write_private(path, content):
@@ -221,19 +221,31 @@ def begin_dashboard_update(candidate_id):
             after = os.fstat(f.fileno())
         if len(release) != before.st_size or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
             raise ValueError('The download is incomplete or changed. Try again.')
-        try:
-            tree = ast.parse(release, filename=path.name)
-            compile(tree, path.name, 'exec')
-        except (SyntaxError, ValueError, UnicodeError):
-            raise ValueError('The new file is not valid Python. No changes made.')
-        markers = {}
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and type(node.value.value) is int:
-                for item in node.targets:
-                    if isinstance(item, ast.Name) and item.id in ('DASHBOARD_VERSION', 'DASHBOARD_UPDATE_PROTOCOL'):
-                        markers[item.id] = node.value.value
-        if markers != {'DASHBOARD_VERSION': candidate['version'], 'DASHBOARD_UPDATE_PROTOCOL': DASHBOARD_UPDATE_PROTOCOL}:
-            raise ValueError('This file is not a compatible dashboard release. No changes made.')
+        if validate_release(release,path.name)!=candidate['version']:
+            raise ValueError('The file and version do not match.')
+        return stage_release(release,candidate)
+
+
+def validate_release(release,name):
+    try:
+        tree = ast.parse(release, filename=name)
+        compile(tree, name, 'exec')
+    except (SyntaxError, ValueError, UnicodeError):
+        raise ValueError('The new file is not valid Python. No changes made.')
+    markers = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and type(node.value.value) is int:
+            for item in node.targets:
+                if isinstance(item, ast.Name) and item.id in ('DASHBOARD_VERSION', 'DASHBOARD_UPDATE_PROTOCOL'):
+                    markers[item.id] = node.value.value
+    version=markers.get('DASHBOARD_VERSION',0)
+    if not 0<version<1000000 or markers.get('DASHBOARD_UPDATE_PROTOCOL')!=DASHBOARD_UPDATE_PROTOCOL:
+        raise ValueError('This file is not a compatible dashboard release.')
+    return version
+
+
+def stage_release(release,candidate):
+        global update_started
         _write_private(UPDATE_BACKUP, ACTIVE_SCRIPT.read_bytes())
         _write_private(UPDATE_PENDING, release)
         save_json(UPDATE_STATUS, {'state': 'installing', 'target': candidate['version'],
@@ -467,7 +479,9 @@ def csv_action(payload):
 
 
 def fetch(url):
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/8.0'}), timeout=8) as r:
+    if sleeping.is_set():
+        raise OSError('Bedtime mode')
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/13.0'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -905,7 +919,7 @@ def ms_item(row):
 
 def ms_sync(force=False):
     global ms_view,ms_last
-    if not ms_account.get('refresh') or not ms_lock.acquire(blocking=False):
+    if sleeping.is_set() or not ms_account.get('refresh') or not ms_lock.acquire(blocking=False):
         return
     try:
         if not ms_account.get('refresh') or (not force and time.monotonic()-ms_last<180):
@@ -1041,7 +1055,7 @@ def ms_request(payload):
 def update(name, force=False):
     fn, interval = sources[name]
     with lock:
-        if name in busy or (not force and time.monotonic() - last.get(name, -1e9) < interval):
+        if sleeping.is_set() or name in busy or (not force and time.monotonic() - last.get(name, -1e9) < interval):
             return
         busy.add(name)
         last[name] = time.monotonic()
@@ -1100,6 +1114,445 @@ def battery_data():
         _battery_cache = result
         return dict(result)
 
+
+# Fire OS releases are separate from local dashboard releases. Only inspect
+# Amazon's public model table. Never download firmware or install an update.
+FIRE_TABLE = ROOT / 'fire_releases.json'
+FIRE_PREF = ROOT / 'fire_device.json'
+FIRE_HELP = 'https://digprjsurvey.amazon.com/csad/help/node/G2JXLC4L34GX73TE?theme=light'
+FIRE_MODELS = ['Fire HD 10 (13th Generation)', 'Fire Max 11 (13th Generation)', 'Fire HD 8 (12th Generation)', 'Fire 7 (12th Generation)', 'Fire HD 10 (11th Generation)', 'Fire HD 10 Plus (11th Generation)', 'Fire HD 8 (10th Generation)', 'Fire HD 8 Plus (10th Generation)', 'Fire HD 10 (9th Generation)', 'Fire 7 (9th Generation)', 'Fire HD 8 (8th Generation)', 'Fire HD 10 (7th Generation)', 'Fire HD 8 (7th Generation)', 'Fire (7th Generation)', 'Fire HD 8 (6th Generation)', 'Fire HD 10 (5th Generation)', 'Fire HD 8 (5th Generation)', 'Fire (5th Generation)', 'Fire HDX 8.9 (4th Generation)', 'Fire HD 7 (4th Generation)', 'Fire HD 6 (4th Generation)']
+release_lock = threading.Lock()
+
+
+def fire_version(s):
+    s = str(s).strip()
+    if not re.fullmatch(r'[4-9][0-9]?(?:\.\d{1,3}){2,4}',s):
+        return ()
+    return tuple(int(x) for x in s.split('.'))+(0,)*(4-s.count('.'))
+
+
+def installed_version():
+    try:
+        if Path('/system/bin/getprop').exists():
+            value = subprocess.check_output(['/system/bin/getprop','ro.build.version.name'],timeout=2).decode().strip()
+            value=re.sub(r'^Fire\s*OS\s*','',value,flags=re.I)
+            if fire_version(value):
+                return value
+    except (OSError,ValueError,subprocess.SubprocessError):
+        pass
+    return ''
+
+
+def parse_amazon(raw):
+    import html
+    parts=re.split(r'<h2\b[^>]*>(.*?)</h2>',raw.decode('utf-8','replace'),flags=re.I|re.S)
+    table={}
+    for i in range(1,len(parts)-1,2):
+        title=' '.join(html.unescape(re.sub('<[^>]+>',' ',parts[i])).split())
+        if not re.fullmatch(r'(?:Kindle )?Fire[^<>]{0,60}Generation\)',title):
+            continue
+        body=' '.join(html.unescape(re.sub('<[^>]+>',' ',parts[i+1])).split())
+        versions=re.findall(r'Fire\s*OS\s*([4-9][0-9]?(?:\.\d{1,3}){2,4})(?![\d.])',body,re.I)
+        if len(set(versions))==1:
+            table[title]=versions[0]
+    if not table:
+        raise ValueError('Amazon release table unavailable')
+    return table
+
+
+def fire_info(payload):
+    with release_lock:
+        pref=read_json(FIRE_PREF)
+        table=read_json(FIRE_TABLE)
+        detected=installed_version()
+        stale=False
+        model=pref.get('model','')
+        current=detected or pref.get('version','')
+        choices=list(dict.fromkeys(FIRE_MODELS+list(table.get('versions',{}))))
+        if payload.get('check'):
+            model=payload.get('model','')
+            current=str(payload.get('version','')).strip()
+            if model not in choices or not fire_version(current):
+                return {'ok':False,'error':'Select your exact tablet generation and enter the Fire OS version.'}
+            save_json(FIRE_PREF,{'model':model,'version':current})
+        if model and (payload.get('check') or time.time()-table.get('at',0)>86400):
+            try:
+                rows=parse_amazon(fetch(FIRE_HELP))
+                table={'at':time.time(),'versions':rows}
+                save_json(FIRE_TABLE,table)
+            except Exception:
+                stale=True
+        models=list(dict.fromkeys(FIRE_MODELS+list(table.get('versions',{}))))
+        latest=table.get('versions',{}).get(model,'')
+        comparison='unknown'
+        if fire_version(latest) and fire_version(current):
+            comparison='newer' if fire_version(latest)>fire_version(current) else 'current'
+        stamp=dt.datetime.fromtimestamp(table['at']).strftime('%d %b %Y, %H:%M') if table.get('at') else ''
+        return dict(ok=True,models=models,model=model,current=current,detected=bool(detected),latest=latest,
+                    comparison=comparison,stale=stale,checked=stamp)
+
+
+SLEEP_FLAG = ROOT / 'bedtime'
+sleeping = threading.Event()
+# Optional trusted GitHub source. Keep source settings and staged code in
+# private Termux storage. The Downloads folder never participates in automatic installs.
+GH_FILE = ROOT / 'github.json'
+GH_STAGE = ROOT / 'github_candidate.py'
+GH_MUTEX = threading.Lock()
+GH_BUSY = False
+GH_LAST = 0
+GH_HASH = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+GH_DEFAULT = dict(repo='rhn-ak/Ipad-Dashboard',branch='',path='',mode='notify',minutes=720,channel='releases')
+gh = dict(GH_DEFAULT, **read_json(GH_FILE))
+if not gh.get('repo'):
+    gh=GH_DEFAULT.copy()
+elif 'channel' not in read_json(GH_FILE):
+    # Upgrade an existing V12 dual-source configuration without enabling new permissions.
+    gh.update(channel='both',pending=None,checked=0,seen={})
+
+
+def gh_due(c):
+    last=c.get('checked',0)
+    return not last or not 0<=time.time()-last<int(c['minutes'])*60
+
+
+class GitRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if target.scheme != 'https' or target.netloc not in (
+            'api.github.com','github.com','release-assets.githubusercontent.com',
+            'objects.githubusercontent.com','raw.githubusercontent.com','github-releases.githubusercontent.com'
+        ):
+            raise ValueError('Unexpected GitHub redirect. Check the repository address.')
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+
+def gh_request(endpoint, raw=False):
+    if sleeping.is_set():
+        raise ValueError('Paused during bedtime.')
+    req=Request('https://api.github.com/repos/'+endpoint,headers={
+        'Accept':'application/octet-stream' if raw=='asset' else
+                 'application/vnd.github.raw+json' if raw else 'application/vnd.github+json',
+        'User-Agent':'FireDashboard/13'})
+    # Keep credentials out of URLs, redirected asset requests and all status responses.
+    if gh.get('credential') and endpoint.split('/')[:2]==gh['repo'].split('/'):
+        req.add_unredirected_header('Authorization','Bearer '+gh['credential'])
+    with build_opener(GitRedirect).open(req,timeout=12) as res:
+        body=res.read(UPDATE_LIMIT+1)
+        if len(body)>UPDATE_LIMIT:
+            raise ValueError('GitHub returned a file larger than 4 MB.')
+    return body if raw else json.loads(body)
+
+
+def gh_config(p):
+    repo=str(p.get('repo','')).strip().rstrip('/')
+    repo=re.sub(r'^https://github\.com/','',repo,flags=re.I)
+    repo=re.sub(r'\.git$','',repo)
+    branch=str(p.get('branch','')).strip()
+    path=str(p.get('path','')).strip()
+    channel=p.get('channel','releases')
+    mode=p.get('mode')
+    if mode not in ('off','auto','notify') or str(p.get('minutes')) not in ('15','30','60','360','720','1440'):
+        raise ValueError('Choose an update mode and interval.')
+    if channel not in ('releases','both'):
+        raise ValueError('Select releases only or releases and commits.')
+    if not re.fullmatch(r'[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}',repo) or '..' in repo or repo.endswith('/.'):
+        raise ValueError('Use a GitHub URL or owner/repository.')
+    for value in (branch,path):
+        if value and (not re.fullmatch(r'[a-zA-Z0-9_.][a-zA-Z0-9_./ -]{0,179}',value) or '..' in value or '//' in value or value.endswith('/')):
+            raise ValueError('Check the branch and file path.')
+    if path and not path.endswith('.py'):
+        raise ValueError('Enter a .py file path or leave it blank for automatic detection.')
+    if mode=='auto' and p.get('trust') is not True:
+        raise ValueError('Confirm that you trust the selected GitHub source.')
+    c=dict(repo=repo,branch=branch,path=path,mode=mode,minutes=int(p['minutes']),channel=channel)
+    supplied=str(p.get('credential','')).strip()
+    if supplied and not re.fullmatch(r'[A-Za-z0-9_]{20,255}',supplied):
+        raise ValueError('Check the fine-grained GitHub token.')
+    if repo.lower()==gh.get('repo','').lower():
+        for name in ('repository_id','credential','attempted'):
+            if name in gh:c[name]=gh[name]
+        if all(c[k]==gh.get(k) for k in ('branch','path','channel')) and not supplied and not p.get('forget'):
+            for name in ('seen','checked','pending','message','resolved'):
+                if name in gh:c[name]=gh[name]
+    if p.get('forget') is True:c.pop('credential',None)
+    elif supplied:c['credential']=supplied
+    if mode=='off' and c.get('pending'):
+        c.update(pending=None,seen={})
+    return c
+
+
+def gh_filename(entries, path=''):
+    names=[a.get('name','') for a in entries if a.get('type','file')=='file']
+    expected=path.split('/')[-1] or 'fire_dashboard.py'
+    if expected in names:return expected
+    return max((n for n in names if UPDATE_NAME.fullmatch(n)),
+               key=lambda x:int(UPDATE_NAME.fullmatch(x)[1]),default='')
+
+
+def gh_path(repo,ref,configured):
+    if configured:return configured
+    entries=gh_request(repo+'/contents?'+urlencode({'ref':ref}))
+    return gh_filename(entries)
+
+
+def gh_sources(c):
+    repo=c['repo']
+    identity=gh_request(repo)
+    if identity.get('full_name','').lower()!=repo.lower() or not identity.get('id'):
+        raise ValueError('Repository name changed. Confirm the new address in Settings.')
+    if c.get('repository_id',identity['id'])!=identity['id']:
+        raise ValueError('Repository identity changed. Automatic installation stopped.')
+    c['repository_id']=identity['id']
+    sources=[]
+    try:
+        rel=gh_request(repo+'/releases/latest')
+    except HTTPError as e:
+        if e.code!=404: raise
+        rel={}
+    c['resolved']=''
+    c.pop('branch_issue',None)
+    if rel and not rel.get('draft') and not rel.get('prerelease'):
+        tag=str(rel['tag_name'])
+        assets=rel.get('assets',[])
+        chosen=gh_filename(assets,c['path'])
+        if chosen:
+            a=next(a for a in assets if a.get('name')==chosen)
+            key='asset-'+str(int(a['id']))
+            sources.append((key,'Release '+tag,repo+'/releases/assets/'+str(int(a['id'])),'asset',a.get('digest')))
+        else:
+            try:target=gh_path(repo,tag,c['path'])
+            except HTTPError as e:
+                if e.code!=404:raise
+                target=''
+            if target:
+                sources.append(('release-'+str(int(rel['id'])),'Release '+tag,
+                                repo+'/contents/'+quote(target,safe='/')+'?ref='+quote(tag,safe=''),True,None))
+            else:c['branch_issue']='No dashboard file found in the tagged release.'
+    if c['channel']=='releases':
+        return sources
+    branch=c['branch'] or identity.get('default_branch') or 'main'
+    try:
+        file=gh_path(repo,branch,c['path'])
+        if not file:
+            c['branch_issue']='Set the dashboard file path to track commits.'
+            return sources
+        c['resolved']=branch+' · '+file
+        rows=gh_request(repo+'/commits?'+urlencode({'sha':branch,'path':file,'per_page':1}))
+    except HTTPError as e:
+        if e.code not in (404,409):raise
+        rows=[]
+    if rows:
+        rev=rows[0]['sha']
+        if not re.fullmatch(r'[0-9a-f]{40}',rev):
+            raise ValueError('Invalid GitHub commit reference.')
+        sources.append((rev,'Commit '+rev[:8],repo+'/contents/'+quote(file,safe='/')+'?ref='+rev,True,None))
+    else:c['branch_issue']='No matching commits. Check the branch and file path.'
+    return sources
+
+
+def gh_snapshot():
+    c=gh
+    return dict(ok=True,**{k:c[k] for k in GH_DEFAULT},busy=GH_BUSY,pending=c.get('pending'),
+                message=c.get('message','Ready to check GitHub.'),has_token=bool(c.get('credential')),
+                resolved=c.get('resolved',''),next_check=dt.datetime.fromtimestamp(c['checked']+c['minutes']*60).strftime('%d %b, %H:%M') if c.get('checked') and c['mode']!='off' else '',
+                checked=dt.datetime.fromtimestamp(c['checked']).strftime('%d %b, %H:%M') if c.get('checked') else '')
+
+
+def gh_scan(c):
+    global gh,GH_BUSY
+    try:
+        sources=gh_sources(c)
+        choices=[]
+        seen=dict(c.get('seen',{}))
+        pending=c.get('pending') or {}
+        issues=[c['branch_issue']] if c.get('branch_issue') else []
+        for key,label,url,raw,digest in sources:
+            kind=label.split(' ')[0]
+            if seen.get(kind)==key and pending.get('key')!=key:
+                continue
+            try:
+                if pending.get('key')==key and GH_STAGE.exists():
+                    code=GH_STAGE.read_bytes()
+                    if hashlib.sha256(code).hexdigest()!=pending['id']:
+                        code=gh_request(url,raw)
+                else:
+                    code=gh_request(url,raw)
+                ident=hashlib.sha256(code).hexdigest()
+                if digest and digest!='sha256:'+ident:
+                    raise ValueError('Release digest mismatch.')
+                version=validate_release(code,c['path'])
+                seen[kind]=key
+                if version<DASHBOARD_VERSION or ident==GH_HASH or ident==c.get('attempted'):
+                    continue
+                # Higher version wins. Prefer the branch for same-version changes.
+                info=dict(key=key,id=ident,label=label,version=version)
+                choices.append((version,kind=='Commit',info,code))
+            except HTTPError as e:
+                if e.code!=404: raise
+                issues.append(label+' has no matching file.')
+            except ValueError as e:
+                issues.append(label+' · '+str(e))
+        if sleeping.is_set(): return
+        with GH_MUTEX:
+            if gh.get('repo')!=c['repo']: return
+            c.update(seen=seen,checked=time.time(),pending=None)
+            message='No newer dashboard found.' if sources else ('No published releases yet.' if not issues else '')
+            if choices:
+                _,_,item,body=max(choices,key=lambda x:x[:2])
+                _write_private(GH_STAGE,body)
+                c['pending']=item
+                message=item['label']+' · v'+str(item['version'])+' ready.'
+            c['message']=' '.join([message]+issues)
+            save_json(GH_FILE,c)
+            gh=c
+    except Exception as e:
+        if isinstance(e,HTTPError):
+            reason={401:'GitHub authentication failed. Check your fine-grained token.',403:'GitHub denied the request. Check access or try again later.',404:'GitHub could not find this repository. Check the URL or add a read-only token for a private repository.',429:'GitHub rate limit reached. Try again later.'}.get(e.code,'GitHub returned HTTP '+str(e.code)+'.')
+        elif isinstance(e,ValueError) and not isinstance(e,json.JSONDecodeError):
+            reason=str(e)[:160]
+        else: reason='Could not check GitHub. Check the connection and try again.'
+        with GH_MUTEX:
+            gh=dict(gh,message=reason,checked=time.time(),pending=None,seen={})
+            save_json(GH_FILE,gh)
+    finally:
+        with GH_MUTEX: GH_BUSY=False
+
+
+def gh_start(manual=False):
+    # Caller holds GH_MUTEX
+    global GH_BUSY,GH_LAST
+    if GH_BUSY or (gh['mode']=='off' and not manual) or sleeping.is_set() or update_started:return
+    GH_BUSY=True
+    GH_LAST=time.monotonic()
+    threading.Thread(target=gh_scan,args=(gh.copy(),),daemon=True).start()
+
+
+def gh_apply(ident):
+    # Caller holds the settings lock and GH_MUTEX in that order.
+    global gh
+    item=gh.get('pending') or {}
+    if gh['channel']=='releases' and item.get('label','').startswith('Commit '):
+        raise ValueError('Commit updates are off. Check for releases again.')
+    if GH_BUSY or not ident or item.get('id')!=ident:
+        raise ValueError('Check GitHub again before installing.')
+    code=GH_STAGE.read_bytes()
+    if hashlib.sha256(code).hexdigest()!=ident or validate_release(code,'fire_dashboard.py')!=item['version']:
+        raise ValueError('The staged file changed. Check GitHub again.')
+    if item['version']<DASHBOARD_VERSION or ident==GH_HASH:
+        raise ValueError('The running version already covers this file.')
+    with update_guard:
+        if update_started or sleeping.is_set() or Path(__file__).resolve()!=ACTIVE_SCRIPT.resolve():
+            raise ValueError('Run the dashboard as ~/fire_dashboard.py before installing.')
+        previous=gh
+        gh=dict(gh,pending=None,attempted=ident,message=item['label']+' · See installation result above.')
+        save_json(GH_FILE,gh)
+        try:return stage_release(code,item)
+        except Exception:
+            gh=previous
+            save_json(GH_FILE,gh)
+            raise
+
+
+def gh_control(payload):
+    global gh
+    with lock, GH_MUTEX:
+        if not valid_session(str(payload.get('token',''))) or sleeping.is_set():
+            raise ValueError('Unlock settings first.')
+        action=payload.get('action')
+        if action=='get':return gh_snapshot()
+        if action=='install':return gh_apply(payload.get('id'))
+        if GH_BUSY:raise ValueError('A GitHub check is already running.')
+        if action in ('save','savecheck'):
+            new=gh_config(payload)
+            if action=='save' and new['mode']=='off':
+                new.update(message='Automatic checks are off. You can check manually.')
+            save_json(GH_FILE,new)
+            gh=new
+        elif action!='check':raise ValueError('Unknown action.')
+        gh_start(manual=action in ('check','savecheck'))
+        return gh_snapshot()
+
+
+def gh_watch(server):
+    while True:
+        time.sleep(15)
+        if sleeping.is_set() or update_started or gh['mode']=='off':continue
+        try:
+            with lock,GH_MUTEX:
+                if GH_BUSY or sleeping.is_set() or update_started:continue
+                if gh_due(gh) or (gh.get('pending') and not GH_LAST):
+                    gh_start()
+                    continue
+                if gh['mode']!='auto' or not gh.get('pending'):continue
+                if any(v>time.monotonic() for v in sessions.values()) or busy or ms_lock.locked():continue
+                gh_apply(gh['pending']['id'])
+            server.shutdown()
+            return
+        except (ValueError,OSError) as error:
+            with GH_MUTEX:
+                gh['message']=str(error)[:160]
+                gh['mode']='notify'
+                try:save_json(GH_FILE,gh)
+                except OSError:pass
+
+if SLEEP_FLAG.exists():
+    sleeping.set()
+
+# A passive charging listener, no periodic dashboard work.
+SLEEP_HTML = r'''<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sleep</title>
+<style>
+html,body{background:#000;margin:0;width:100%;height:100%;overflow:hidden}
+button{outline:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent;user-select:none}
+#wake{background:#000;border:0;width:100%;height:100%;color:#8193ac;font:500 17px sans-serif}
+#prompt{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);color:#687b92;background:#090e14;border:1px solid #243142;padding:0 20px;height:54px;border-radius:17px;white-space:nowrap;font:600 16px sans-serif}
+#prompt[hidden]{display:none}#prompt svg{vertical-align:middle;margin-right:9px}
+</style></head><body>
+<button aria-label="Double tap to wake dashboard" id="wake"></button>
+<button id="prompt" hidden><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8"><path d="M3 18h18M1 21h22M6 15a6 6 0 0 1 12 0M12 3v3M3 7l2 2m16-2-2 2"/></svg>Wake dashboard</button>
+<script>
+(function(){
+ var b=document.getElementById('wake'),p=document.getElementById('prompt'),last=0,busy=false;
+ var end=0,timer=0,charging=null;
+ function hide(){clearTimeout(timer);end=0;p.hidden=true}
+ function show(){
+   hide();last=0;b.textContent='';end=Date.now()+45000;p.hidden=false;
+   timer=setTimeout(hide,45000)
+ }
+ function wake(){
+   if(busy)return;
+   hide();last=0;busy=true;
+   var x=new XMLHttpRequest();x.open('POST','/api/bedtime');x.timeout=6000;
+   x.setRequestHeader('Content-Type','application/json');
+   function fail(){busy=false;b.textContent='Could not wake. Double tap to retry.'}
+   x.onload=function(){if(x.status===200)location.replace('/');else fail()};
+   x.onerror=x.ontimeout=fail;x.send('{"sleep":false}')
+ }
+ b.onclick=function(){
+   var t=Date.now();
+   if(t-last>700||!last){last=t;return}
+   wake()
+ };
+ p.onclick=function(){if(end>Date.now())wake();else hide()};
+ function watch(battery){
+   function read(){
+     var now=battery.charging;
+     if(typeof now!=='boolean')return;
+     if(!now)hide();
+     else if(charging===false&&!busy)show();
+     charging=now;
+   }
+   read();battery.addEventListener('chargingchange',read);
+   document.addEventListener('visibilitychange',function(){
+     if(end&&Date.now()>=end)hide();
+     if(!document.hidden)read()
+   });
+ }
+ window.wakeFromBed=wake;
+ if(window.FirePanel){window.FirePanel.bedtime(true);return}
+ try{if(navigator.getBattery)navigator.getBattery().then(watch,function(){})}catch(e){}
+})();</script></body></html>'''
 
 HTML = r'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Fire Dashboard</title><style>
 :root{--bg:#09111c;--panel:#111d2b;--panel2:#162638;--line:#24384d;--text:#edf3fb;--muted:#9eb0c5;--blue:#4e7fd8;--blue2:#2e548f;--good:#82d8b0;--warn:#e7bf62;--danger:#e88f8f}
@@ -1626,16 +2079,155 @@ button:active{filter:brightness(1.22)}
 .calendar-full .month-card .month-grid .day.with-hijri{gap:3px}
 .calendar-full .month-card .month-grid.paired .day.with-hijri{gap:5px}
 
-</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><script>
+#moon{width:44px;height:44px;min-width:44px;padding:0;color:#c0ceff;display:flex;align-items:center;justify-content:center}
+#bed[hidden]{display:none!important}#bed{position:fixed;inset:0;top:0;bottom:0;left:0;right:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:#060912dc;padding:16px}
+#bed section{width:430px;max-width:100%;max-height:100%;overflow:auto;padding:24px;border-radius:22px;background:linear-gradient(150deg,#202d42,#151a23);border:1px solid #435372}
+#bed h2{font-size:24px;margin:0}#bed p{color:#c5d3e6;font-size:16px;line-height:1.4;margin:12px 0}
+#bedMessage{color:#ffadaf}.bedActions{display:flex;gap:10px;margin-top:20px}.bedActions button{flex:1;min-height:48px}
+/* Keep the main date prominent. The first of each lunar month has a gold label. */
+.calendar-full .month-card .month-grid .day.with-hijri{display:block;position:relative;padding:0;text-align:center}
+.calendar-full .month-card .month-grid .day.with-hijri .day-num{position:absolute;left:44%;top:60%;transform:translate(-50%,-50%);line-height:1;font-size:var(--civil-size,25px)}
+.calendar-full .month-card .month-grid .day.with-hijri .hijri-day{position:absolute;top:5%;right:5%;color:#e1cba7;font-weight:500;line-height:1.1;font-size:var(--lunar-size,15px);white-space:nowrap}
+.calendar-full .month-card .month-grid .day.with-hijri .month-start{background:#544634;color:#ffe4ae;border-radius:5px;padding:1px 3px;top:4%;right:5%;font-size:var(--start-size,12px);font-weight:700}
+.calendar-full .month-card .month-grid .day.new-lunar{border-color:#9e835e}
+.calendar-full .month-card .month-grid .day.new-lunar .day-num{top:61%;left:49%}
+.calendar-full .month-card .month-grid .day.with-hijri .dots{bottom:4%}
+.calendar-full .month-card .month-grid.tight .day.with-hijri .day-num{left:38%;top:60%}
+.calendar-full .month-card .month-grid.tight .day.new-lunar .day-num{left:44%;top:61%;font-size:var(--start-civil)}
+.calendar-full .month-card .month-grid.tight .day.with-hijri .month-start{padding:1px 3px}
+.fire-settings{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+.fire-title,.fire-form,.guard-tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.fire-title{justify-content:space-between}.fire-title h3{margin:0;font-size:19px}
+.fire-form select,.fire-form input{min-width:0;background:#10151f;color:#eef5fd;font:inherit;border:1px solid #454f61;border-radius:10px;padding:10px;height:45px}
+.fire-form select{flex:2 1 215px;max-width:100%}.fire-form input{flex:1 1 125px}
+.fire-badge{background:#273449;color:#c9e0ff;border-radius:8px;padding:7px 10px;font-size:13px}
+.fire-badge.available{color:#ffdc9d;background:#4b3d2c}
+.fire-settings .note{margin:8px 0 12px}.guard-tools .note{width:100%;margin-bottom:0}
+.fire-notes summary{padding:12px 0;color:var(--blue);cursor:pointer}
+.guard-tools{margin-top:14px;padding-top:5px;border-top:1px solid var(--line)}
+@media(max-width:850px){.topbar .date{font-size:12px}.topbar .clock{font-size:29px}}
+@media(max-width:745px){.topbar .date{display:none}}
+@media(max-width:520px){#refreshLabel,.topbar .battery{display:none!important}.topbar .clock{font-size:21px}.refresh-icon{margin:0}}
+body.pin-active .topbar,body.pin-active .nav-rail{display:none}
+body.pin-active .content{padding:0}
+.pin-screen{background:radial-gradient(ellipse at 24% 42%,#1a293d 0%,#121923 38%,#0e1118 76%);height:100%;min-height:350px;display:flex;flex-direction:column;color:#f3f7ff;padding:0 5vw 4vh}
+.pin-top{display:flex;align-items:center;justify-content:space-between;min-height:64px;height:12vh}
+.pin-top button,.pin-pad button{font-family:inherit;cursor:pointer;display:flex;align-items:center;justify-content:center;touch-action:manipulation;transition:background .1s}
+.pin-top .pin-back{padding:0 16px 0 10px;height:44px;border-radius:14px;gap:5px;color:#d3dfef;font-size:16px;border:1px solid #394352;background:#1c2430}
+.pin-clock{font-size:19px;font-weight:600;font-variant-numeric:tabular-nums;color:#bdcadd}
+.pin-grid{display:grid;grid-template-columns:1fr 1fr;flex:1;align-items:center;width:100%;max-width:1160px;margin:auto;min-height:0;padding-bottom:3vh}
+.pin-info{display:flex;flex-direction:column;align-items:center;text-align:center;padding:0 3vw 0 0}
+.pin-icon{display:grid;place-items:center;width:12vh;height:12vh;min-height:56px;min-width:56px;max-height:90px;max-width:90px;border:1px solid #4b688d;background:linear-gradient(145deg,#304f76,#1d304c);color:#b8d6ff;border-radius:29%;margin-bottom:4vh}
+.pin-icon svg{width:50%;height:50%}
+.pin-label{text-transform:uppercase;color:#a4c9f9;letter-spacing:2.3px;font-weight:700;font-size:13px}
+.pin-info h1{font-size:clamp(32px,4.6vw,54px);letter-spacing:-1.5px;margin:1.5vh 0 4vh;line-height:1.15}
+.pin-dots{display:flex;gap:clamp(7px,1.45vw,18px)}
+.pin-dots i{width:clamp(13px,1.65vw,22px);height:clamp(13px,1.65vw,22px);border:2px solid #7489a4;border-radius:50%}
+.pin-dots i.filled{background:#9dc9ff;border-color:#9dc9ff}
+.pin-note{margin:4vh 0 0;color:#b7c3d5;font-size:clamp(15px,1.7vw,20px);line-height:1.5;min-height:3em;max-width:340px}
+.pin-error{color:#ffafb4}
+.pin-pad{display:grid;width:96%;max-width:460px;margin:auto;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(4,minmax(0,1fr)) minmax(0,.86fr);height:100%;max-height:550px;gap:clamp(8px,1.9vh,16px)}
+.pin-key,.pin-submit{border-radius:clamp(14px,2.8vh,22px);border:1px solid #3b4658;background:linear-gradient(145deg,#252e3d,#1e2531);color:#f5f8ff;font-size:clamp(26px,5.1vh,41px);font-weight:500;padding:0}
+.pin-pad .pin-fn{font-size:17px;font-weight:600;color:#b8cbe5;background:#171e29}
+.pin-submit{grid-column:1/-1;gap:14px;font-size:clamp(17px,3vh,23px);font-weight:600;background:#315d9d;border-color:#6895d6}
+.pin-arr{font-size:1.4em;font-weight:400}
+.pin-submit:disabled{color:#b2c8e6;background:#203653;border-color:#355175;cursor:default}
+.pin-screen button:active:not(:disabled){background:#416797}
+.pin-screen button:focus-visible{outline:3px solid #93beff;outline-offset:2px}
+@media(orientation:portrait),(max-width:555px){
+ .pin-screen{padding:0 6vw 4vh;min-height:580px}
+ .pin-top{height:9vh;min-height:54px}
+ .pin-grid{grid-template-columns:1fr;grid-template-rows:auto 1fr;gap:2vh;padding:0}
+ .pin-info{padding:0}.pin-icon{width:7vh;height:7vh;min-width:40px;min-height:40px;margin-bottom:2vh}
+ .pin-info h1{font-size:clamp(26px,4.3vh,46px);margin:1vh 0 2.5vh}
+ .pin-note{margin:2vh 0 0;min-height:2em}
+ .pin-pad{gap:1.2vh;max-height:600px}
+}
+.control-room .option{flex-wrap:wrap;gap:9px;padding:13px 0}
+.option .segments{max-width:100%;flex-wrap:wrap}
+.control-room .segments button{font-size:14px;min-height:39px;padding:8px 12px}
+.setting-menu{position:sticky;top:0;align-self:start;max-height:calc(100vh - 90px);overflow:auto;background:#10141c;z-index:2;padding:6px;border:1px solid #303846;border-radius:16px}
+.control-room .option strong{font-weight:600}
+.control-room .subpane h2{font-size:23px}
+.subpane .subhead{font-size:13px;color:#a2c7f4;text-transform:uppercase;letter-spacing:1.5px;margin:18px 0 8px}
+.control-room .option .segments .chosen{background:#2a4a70;border-color:#608cc4;color:white}
+#prefNote{margin:12px 0;text-align:center;font-size:13px}
+body.no-date #date,body.no-dash .day-dash,body.icons-only .tabbtn span+span{display:none!important}
+body.icons-only .nav-rail{flex-basis:64px}
+body.icons-only .tabbtn{justify-content:center;align-items:center}
+body.icons-only .tabicon svg{height:26px;width:26px}
+body.compact-agenda .agenda-event{padding-top:6px;padding-bottom:6px}
+body.compact-agenda .agenda-card{margin-bottom:6px}
+.github{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+.github h3{margin:0;font-size:19px}
+.github .gh-fields{display:grid;grid-template-columns:1fr 2fr;gap:12px;margin-bottom:12px}
+.gh-fields>div:first-child{grid-column:1/-1}
+.gh-fields>div{min-width:0}.github input{width:100%}
+.github .gh-status{line-height:1.5;font-size:15px;color:#c8d8f0;margin:12px 0;overflow-wrap:anywhere}
+.github label.trust{display:flex;align-items:center;gap:12px;font-size:14px;line-height:1.5;margin:10px 0 16px}
+.github label.trust input{min-height:22px;width:22px;height:22px;flex-shrink:0}
+@media(max-width:760px){.setting-menu{position:static}.control-room .segments button{padding:7px 9px}.pin-dots{gap:8px}}
+.update-tabs{margin:6px 0 15px}
+.update-tabs .segments button{flex:1;min-height:43px}
+.update-tabs .segments{border-radius:14px}
+.github,.fire-settings{margin:0;border:0;padding:0}
+.repo-line,.gh-end{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.repo-line b{font-size:17px;overflow-wrap:anywhere}
+.repo-line small{display:block;margin-top:6px;color:#a5b3c8;font-size:13px}
+.repo-line button,.gh-end button{font-weight:600;min-height:45px;font-size:15px;padding:10px 15px}
+.github .gh-status{font-size:14px;background:#141a24;color:#bbd2ef;border-radius:11px;padding:10px 12px;margin:12px 0 8px}
+.gh-options .option{padding:8px 0}
+.gh-options .option:first-child{border:0}
+.gh-options .option button{padding:8px 10px;font-size:14px}
+.gh-options .segments[aria-label="Check every"]{display:grid;grid-template-columns:repeat(6,1fr);max-width:100%}
+.gh-access{margin:12px 0 16px;border-top:1px solid #38414e;border-bottom:1px solid #38414e}
+.gh-access summary{font-size:15px;font-weight:600;cursor:pointer;padding:15px 0;color:#afcff9}
+.github .gh-fields>div:last-child{grid-column:1/-1}
+.gh-end .note{margin:0;flex:1}
+.gh-end button:disabled{opacity:.55}
+.ota-states{display:grid;gap:7px;margin:8px 0 14px;width:100%}
+.ota-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;background:#131922;border-radius:10px;font-size:15px}
+.ota-row span{color:#edc98d;font-size:14px}
+.ota-row span.filtered{color:#9edec1}
+.guard-tools{border:0;padding:0;margin:0 0 18px}
+#updateResult:empty{display:none}
+@media(max-width:980px){.gh-options .segments[aria-label="Check every"]{grid-template-columns:repeat(3,1fr)}.gh-options .segments button{min-width:60px}}
+@media(max-width:620px){.update-tabs .segments button{padding:6px 4px}.gh-options .option button{font-size:13px;padding:7px 6px}.repo-line button{width:100%}}
+</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg></button><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
+<h2 id="bedTitle">Ready for sleep?</h2>
+<p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
+<p>If the display is off, use the power button first. Camera and motion detection stay under WallPanel’s control.</p>
+<div id="bedMessage" role="status"></div><div class="bedActions"><button class="btn" id="bedCancel">Cancel</button><button class="btn primary" id="bedStart">Sleep now</button></div>
+</section></div><script>
 (function(){
 var tabs=['Home','Calendar','Timeline','Weather','Trello','Tracker','AI'];
 var tab='Home';
 var data={};
+var bed=document.getElementById('bed'), moon=document.getElementById('moon'),startSleep=document.getElementById('bedStart');
+moon.onclick=function(){
+ document.getElementById('bedMessage').textContent='';
+ bed.hidden=false;document.getElementById('bedCancel').focus()
+};
+document.getElementById('bedCancel').onclick=function(){bed.hidden=true;moon.focus()};
+startSleep.onclick=function(){
+ var msg=document.getElementById('bedMessage');
+ if(updateBusy||habitBusy){msg.textContent='Wait for the current save or update to finish.';return}
+ startSleep.disabled=true;document.getElementById('bedCancel').disabled=true;
+ var x=new XMLHttpRequest();x.open('POST','/api/bedtime');x.timeout=6000;
+ x.setRequestHeader('Content-Type','application/json');
+ function fail(){startSleep.disabled=false;document.getElementById('bedCancel').disabled=false;msg.textContent='Unable to pause. Try again.'}
+ x.onload=function(){if(x.status===200)location.replace('/');else fail()};
+ x.onerror=x.ontimeout=fail;x.send('{"sleep":true}')
+};
+if(window.FirePanel){
+ window.FirePanel.bedtime(false);
+ document.querySelectorAll('#bed p')[1].textContent='Fire Panel will release the camera and let the display turn off. Use the power button if the screen stays off.';
+}
 var settingsUnlocked=false;
 var settingsToken='';
 var unlockTimer;
 function lockSettings(redraw){updateConfirm='';if(settingsToken)saveJson('/api/settings/lock',{token:settingsToken},function(){});settingsUnlocked=false;settingsToken='';clearTimeout(unlockTimer);if(redraw)render()}
-function opened(r){if(tab!=='Settings'){saveJson('/api/settings/lock',{token:r.token},function(){});return}settingsUnlocked=true;settingsToken=r.token||'';clearTimeout(unlockTimer);unlockTimer=setTimeout(function(){lockSettings(tab==='Settings')},300000);render()}
+function opened(r){if(tab!=='Settings'){saveJson('/api/settings/lock',{token:r.token},function(){});return}settingsUnlocked=true;settingsToken=r.token||'';clearTimeout(unlockTimer);unlockTimer=setTimeout(function(){lockSettings(tab==='Settings')},Math.min(300,Number(pref.lockAfter)||300)*1000);render()}
 var pinSet=false;
 var content=document.getElementById('content');
 var nav=document.getElementById('tabs');
@@ -1664,7 +2256,7 @@ function symbol(name){
 }
 
 document.getElementById('settingsBtn').innerHTML=symbol('Settings');
-function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');var oldY=nav.scrollTop;clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));add(b,'span',undefined,'tabicon').innerHTML=symbol(t);add(b,'span',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;content.scrollTop=0;render()}});
+function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');var oldY=nav.scrollTop;clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));add(b,'span',undefined,'tabicon').innerHTML=symbol(t);add(b,'span',t);b.title=t;b.setAttribute('aria-label',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;if(t==='Weather')enterWeather();content.scrollTop=0;render()}});
  nav.scrollTop=oldY;
  if(nav.dataset.active!==tab){
    nav.dataset.active=tab;var active=nav.querySelector('.active');
@@ -1676,11 +2268,18 @@ var miniMonth=new Date();miniMonth=new Date(miniMonth.getFullYear(),miniMonth.ge
 function todayEntries(d){var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1),today=dateKey(now);return (d.agenda||[]).filter(function(e){if(e.all_day)return e.day===today||(e.start<=today&&e.end&&e.end>today);if(!e.start)return false;var a=new Date(e.start),b=new Date(e.end||e.start);return a<de&&(b>ds||a>=ds)});}
 function eventColor(e,i){var colors=[['#9bc3ff','#294a72'],['#82e4b3','#28513f'],['#ffbc79','#69462b'],['#c7a5ff','#4e3869'],['#ff9299','#67333e'],['#7bd8df','#254f57']];if(e.color&&/^#[0-9a-f]{6}$/i.test(e.color))return [e.color,'#252a34'];return colors[i%colors.length];}
 // Preferences stay in this browser. The PIN and all connections stay on the server.
-var defaults={clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show'};
+var defaults={clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
 var pref={}, section='Display';
 try{pref=JSON.parse(localStorage.getItem('fire_display_v7')||'{}')||{}}catch(e){}
 Object.keys(defaults).forEach(function(k){if(typeof pref[k]!=='string')pref[k]=defaults[k]});
+function enterWeather(){
+ layer=pref.layer;radius=pref.radius;hour=Number(pref.forecast);city='Muscat';showReadings=pref.values==='show'
+}
 function applyPrefs(){
+ document.body.classList.toggle('no-date',pref.dateStyle==='off');
+ document.body.classList.toggle('icons-only',pref.navStyle==='icons');
+ document.body.classList.toggle('compact-agenda',pref.agenda==='compact');
+ document.body.classList.toggle('no-dash',pref.marks==='hide');
  document.body.classList.toggle('still',pref.motion==='off');
  document.body.classList.toggle('balanced',pref.layout==='even');
  document.getElementById('battery').style.display=pref.battery==='show'?'':'none';
@@ -1742,7 +2341,7 @@ function tileLink(c,label,run){
 }
 function renderWeather(w){
  var d=data.weather||{state:'loading'};
- tileLink(w,'Open Muscat weather',function(){tab='Weather';city='Muscat';hour=0;content.scrollTop=0;render()});
+ tileLink(w,'Open Muscat weather',function(){tab='Weather';enterWeather();content.scrollTop=0;render()});
  var head=add(w,'div',undefined,'conditions-title');add(head,'strong','Muscat');
  if(!d.hours){add(w,'div',d.state==='loading'?'Checking weather…':'Weather unavailable. Tap Refresh to retry.','empty');return}
  add(head,'span',d.state==='stale'?'Cached · '+d.updated:d.time.slice(11,16)+' GST',d.state==='stale'?'cached':'');
@@ -1822,7 +2421,7 @@ function fieldMap(area,points){
      var f=sample(x,y),v=f.v,clr=colorScale(v),opacity=layer==='rain'?Math.min(.88,1.4*Math.sqrt(v)):layer==='chance'? .08+.008*v : .70;
      var off=i*4;
      for(var k=0;k<3;k++)img.data[off+k]=clr[k];
-     img.data[off+3]=255*opacity*Math.min(1,(1-r)*22,Math.max(0,(.62-f.dist)*3.8))
+     img.data[off+3]=255*(pref.intensity==='soft'? .65:pref.intensity==='bold'?1.28:1)*opacity*Math.min(1,(1-r)*22,Math.max(0,(.62-f.dist)*3.8))
    }
    ctx.putImageData(img,0,0);
    wind.width=width;wind.height=height;
@@ -2025,6 +2624,7 @@ function hijriText(d,full){ // Civil/tabular Islamic calendar, independent of ne
  var m=Math.max(1,Math.min(12,Math.ceil((jd-29-first(year,1))/29.5)+1));
  var day=Math.floor(jd-first(year,m)+1);
  var names=['Muh','Saf','Rab I','Rab II','Jum I','Jum II','Raj','Sha','Ram','Shaw','Dhu Q','Dhu H'];
+ if(full)names=['Muharram','Safar','Rabi I','Rabi II','Jumada I','Jumada II','Rajab','Sha’ban','Ramadan','Shawwal','Dhu’l-Qidah','Dhu’l-Hijjah'];
  return day+' '+names[m-1]+(full?' '+year+' AH':'');
 }
 function renderMini(mini){var h=add(mini,'div',undefined,'mini-head');var prev=add(h,'button','‹','btn small');prev.setAttribute('aria-label','Previous mini calendar month');var title=add(h,'h2');var next=add(h,'button','›','btn small');next.setAttribute('aria-label','Next mini calendar month');var mg=add(mini,'div',undefined,'mini-grid');function draw(){clear(mg);title.textContent=miniMonth.toLocaleDateString('en-GB',{month:'long',year:'numeric'});['S','M','T','W','T','F','S'].forEach(function(w){add(mg,'div',w,'mini-weekday')});var now=dateKey(new Date()),weeks=weekCount(miniMonth);mg.style.gridTemplateRows='repeat('+(weeks+1)+',minmax(0,1fr))';for(var j=0;j<weeks*7;j++){var d=new Date(miniMonth.getFullYear(),miniMonth.getMonth(),j-miniMonth.getDay()+1),out=d.getMonth()!==miniMonth.getMonth(),key=dateKey(d),current=key===now;var cell=add(mg,'div',undefined,'mini-day'+(out?' out':current?' current':key<now?' elapsed':''));if(!out){cell.dataset.key=key;var mark=dayStatus(key);if(mark)add(cell,'i',undefined,'day-dash '+mark)}
@@ -2174,11 +2774,17 @@ function sizeDates(grid){
  function measure(){
    if(!cell||!cell.clientWidth||!cell.clientHeight)return;
    var w=cell.clientWidth,h=cell.clientHeight;
-   var pair=h<52&&w>=46;
-   grid.classList.toggle('paired',pair);
-   var size=pair?Math.min(24,(w-10)/2.1,h-10):Math.min(36,(h-15)/1.78,w*.65);
-   grid.style.setProperty('--civil-size',Math.floor(size)+'px');
-   grid.style.setProperty('--lunar-size',Math.floor(size*.74)+'px')
+   var tight=h<54||w<56;
+   grid.classList.toggle('tight',tight);
+   var big=Math.floor(Math.min(37,w*.42,h*.45)),small=Math.floor(Math.min(19,w*.25,h*.30));
+   grid.style.setProperty('--civil-size',Math.max(16,big)+'px');
+   grid.style.setProperty('--lunar-size',Math.max(11,small)+'px');
+   grid.style.setProperty('--start-size',Math.max(9,Math.min(14,Math.floor(w*.196),Math.floor(h*.212)))+'px');
+   grid.style.setProperty('--start-civil',Math.max(15,big-1)+'px');
+   Array.prototype.forEach.call(grid.querySelectorAll('.month-start'),function(tag){
+     tag.textContent=tag.title;
+     if(tag.offsetWidth>w*.91)tag.textContent=tag.dataset.short
+   })
  }
  measure();
  if(window.ResizeObserver){dateObserver=new ResizeObserver(measure);dateObserver.observe(cell)}
@@ -2218,7 +2824,11 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
    add(c,'div',String(day),'day-num');
    if(habitState.hijri){
      var hd=hijriText(date,false),parts=hd.split(' ');
-     c.classList.add('with-hijri');add(c,'small',parts[0],'hijri-day'+(parts[0]==='1'?' month-start':'')).title=hd
+     c.classList.add('with-hijri');
+     var firstDay=parts[0]==='1';if(firstDay)c.classList.add('new-lunar');
+     
+     var tag=add(c,'small',firstDay?hd:parts[0],'hijri-day'+(firstDay?' month-start':''));
+     tag.dataset.short=hd;tag.title=hijriText(date,true).replace(/ [0-9]+ AH$/,'')
    }
    var es=dayEvents(items,iso);byDate[iso]=es;
    if(es.length){var dots=add(c,'div',undefined,'dots');for(var j=0;j<Math.min(es.length,3);j++)add(dots,'span',undefined,'dot')}
@@ -2431,7 +3041,7 @@ function updateRequest(cb){
 function paintUpdate(){
  var s=updateState||{}, c=s.candidate, result=s.result||{};
  var badge=document.getElementById('updateBadge');
- badge.hidden=!c&&!updateBusy;badge.textContent=updateBusy?'Updating…':(c?'↑ Update v'+c.version:'');
+ badge.hidden=!c&&!s.remote&&!updateBusy;badge.textContent=updateBusy?'Updating…':(c?'↑ Update v'+c.version:s.remote?'↑ GitHub':'');
  badge.disabled=updateBusy;
  var current=document.getElementById('updateCurrent');if(!current)return;
  current.textContent=s.version?'Version '+s.version:'Checking…';
@@ -2451,15 +3061,16 @@ function paintUpdate(){
  install.hidden=!c||!s.stable_install;install.disabled=!valid;
  install.textContent=updateConfirm?'Confirm installation':(c?'Install v'+c.version:'Install update');
  cancel.hidden=!updateConfirm||updateBusy;
- check.disabled=updateChecking||updateBusy;check.textContent=updateChecking?'Checking…':'Check for updates';
+ check.disabled=updateChecking||updateBusy;check.textContent=updateChecking?'Checking…':'Check Downloads';
 }
+var runningBuild='';
 function checkUpdate(){
  if(updateBusy||updateChecking)return;
  updateChecking=true;paintUpdate();
- updateRequest(function(r){updateChecking=false;if(r)updateState=r;paintUpdate()})
+ updateRequest(function(r){updateChecking=false;if(r){if(runningBuild&&r.build&&r.build!==runningBuild&&!habitBusy&&!trackerDirty&&!settingsUnlocked){location.reload();return}if(!runningBuild)runningBuild=r.build;updateState=r}paintUpdate()})
 }
 function openUpdates(){
- tab='Settings';section='Updates';content.scrollTop=0;render();checkUpdate()
+ if(tab!=='Settings')fromTab=tab;tab='Settings';section='Updates';updatePage=updateState&&updateState.candidate?'local':'github';content.scrollTop=0;render();checkUpdate()
 }
 function waitForUpdate(target,attempt){
  updateRequest(function(r){
@@ -2467,7 +3078,7 @@ function waitForUpdate(target,attempt){
   if(r&&r.result&&r.result.target===target&&['rolled_back','failed'].indexOf(r.result.state)>=0){
    updateBusy=false;updateState=r;paintUpdate();return
   }
-  if(attempt>=40){updateBusy=false;if(r)updateState=r;paintUpdate();var msg=document.getElementById('updateResult');if(msg){msg.textContent='Could not confirm the restart. Refresh WallPanel or check dashboard.log in Termux.';msg.className='error'}return}
+  if(attempt>=40){updateBusy=false;if(r)updateState=r;paintUpdate();var msg=document.getElementById('updateResult');if(msg){msg.textContent='Could not confirm the restart. Reopen Fire Panel or check dashboard.log in Termux.';msg.className='error'}return}
   setTimeout(function(){waitForUpdate(target,attempt+1)},1500)
  })
 }
@@ -2482,31 +3093,273 @@ function installUpdate(){
   if(msg){msg.textContent=r.error||'Update could not start.';msg.className='error'}
  })
 }
-function renderUpdatePane(pane){
- var line=add(pane,'div',undefined,'update-version');
- add(line,'strong','Installed version');add(line,'span','Checking…').id='updateCurrent';
- add(pane,'p','','update-detail').id='updateDetail';
- add(pane,'p','Only install a dashboard Python file you trust. Files never run automatically.','note');
- var row=add(pane,'div',undefined,'row wrap update-controls');
- button(row,'Check for updates','btn',checkUpdate).id='updateCheck';
- button(row,'Install update','btn primary',installUpdate).id='updateInstall';
- button(row,'Cancel','btn',function(){updateConfirm='';paintUpdate()}).id='updateCancel';
- add(pane,'p','','note').id='updateResult';paintUpdate()
+var panelBridge=window.FirePanel||null;
+function showFire(pane){
+ var wrap=add(pane,'section',undefined,'fire-settings');
+ var heading=add(wrap,'div',undefined,'fire-title');
+ add(heading,'h3','Amazon Fire OS');
+ var state=add(heading,'span','Fire OS','fire-badge');
+ var line=add(wrap,'div',undefined,'fire-form');
+ var model=add(line,'select');model.setAttribute('aria-label','Fire tablet model');
+ var version=add(line,'input');version.placeholder='Fire OS version';version.inputMode='decimal';
+ version.setAttribute('aria-label','Installed Fire OS version');
+ var msg=add(wrap,'p','Find the model under Device Options → About Fire Tablet. Use the version shown in System Updates.','note');
+ var check=button(wrap,'Check Amazon releases','btn small',function(){query(true)});
+ var notes=add(wrap,'div',undefined,'fire-notes');
+ function query(force){
+   if(!settingsUnlocked||!wrap.parentNode)return;
+   check.disabled=true;check.textContent='Checking…';
+   saveJson('/api/fire/releases',{token:settingsToken,check:force,model:model.value,version:version.value},function(r){
+     if(!document.body.contains(wrap))return;
+     check.disabled=false;check.textContent='Check Amazon releases';
+     if(!r.ok){state.textContent='Check needed';notes.textContent=r.error||'Unable to check.';return}
+     clear(model);var first=add(model,'option','Select tablet model');first.value='';
+     r.models.forEach(function(m){var opt=add(model,'option',m);opt.value=m});
+     model.value=r.model;version.value=r.current;clear(notes);
+     state.className='fire-badge';state.textContent='Fire OS';
+     if(!r.model)return;
+     var v=r.latest, prefix=r.stale?'Cached · ':'';
+     if(r.comparison==='newer'){
+       state.textContent=prefix+'Update available';state.className+=' available';
+       check.textContent='New Fire OS '+v+' · Details';
+       var disclosure=add(notes,'details');disclosure.open=force;
+       add(disclosure,'summary','Installed '+r.current+'   →   Amazon lists '+v);
+       add(disclosure,'p','Amazon describes these releases as general improvements and performance enhancements. Its tablet list provides no change log for this version.','note');
+       check.onclick=function(){disclosure.open=!disclosure.open};
+       button(notes,'Check again','btn small',function(){query(true)})
+     }else{
+       check.onclick=function(){query(true)};
+       state.textContent=prefix+(r.comparison==='current'?'No newer listing':'Unknown');
+       add(notes,'p',v?'Amazon lists Fire OS '+v+' for this model.':'No matching release could be verified for this model.','note')
+     }
+     if(r.checked)add(notes,'p','Amazon device list · '+r.checked,'note');
+     if(r.stale)add(notes,'p','The live check failed. The listing may be out of date.','error');
+     if(!r.detected)add(notes,'p','Installed version entered manually. Update it here after installing Fire OS.','note')
+   })
+ }
+ function edit(){check.onclick=function(){query(true)};check.textContent='Check Amazon releases';clear(notes);state.className='fire-badge';state.textContent='Fire OS'}
+ version.oninput=model.onchange=edit;
+ var controls=add(wrap,'div',undefined,'guard-tools');
+ if(panelBridge){
+   var badge=add(controls,'p','','note');
+   var guard=button(controls,'Manage update blocking','btn small',function(){panelBridge.manageUpdates()});
+   var states=add(controls,'div',undefined,'ota-states');
+   function refresh(){
+     if(!document.body.contains(wrap))return;
+     badge.textContent=panelBridge.guardStatus();clear(states);
+     if(panelBridge.updaterStates){
+       var values=panelBridge.updaterStates().split('|');
+       ['Fire OS updater','OTA override','Amazon Appstore'].forEach(function(t,i){
+         var row=add(states,'div',undefined,'ota-row');add(row,'b',t);
+         add(row,'span',values[i]||'Unknown',/^(Disabled|Local filter active)/.test(values[i])?'filtered':'')
+       })
+     }else add(states,'span','Install Fire Panel v13 to see individual package states.','note')
+   }
+   window.displayGuard=refresh;refresh();
+   button(controls,'Refresh status','btn small',refresh);
+   button(controls,'Open device settings','btn small',function(){panelBridge.deviceSettings()});
+ }else add(controls,'p','Open the dashboard in Fire Panel to manage update blocking. A browser cannot control Fire OS.','note');
+ wrap.insertBefore(controls,line);
+ add(wrap,'p','This checks the public version list only. Blocking future downloads cannot cancel an update already on the tablet. Pausing updates can delay security fixes.','note');
+ add(wrap,'p','The optional Windows helper Fire_Updates.cmd can request a pause for this tablet profile. Protected components may refuse.','note');
+ add(wrap,'p','For Appstore apps, turn off Automatic Updates in Amazon Appstore settings.','note');
+ query(false)
+}
+function motionSettings(box){
+ if(!panelBridge)return;
+ var panel=add(box,'div',undefined,'option');add(panel,'strong','Daytime motion wake');
+ var b=button(panel,'','btn small',function(){panelBridge.motionSettings()});
+ window.displayMotion=function(){b.textContent=panelBridge.motionEnabled()?'On':'Off'};
+ window.displayMotion();
+ add(box,'p','When enabled, the display dims after one idle minute. Motion or a tap restores it. Bedtime releases the camera.','note')
 }
 
-function renderSettings(){
- var wrap=add(content,'div',undefined,'control-room');
- if(!settingsUnlocked){
-   var box=card(wrap,null,'gate');
-   var icon=add(box,'div',undefined,'gate-icon');
-   icon.innerHTML='<svg viewBox="0 0 32 32" stroke="currentColor" stroke-width="2.4" fill="none"><rect x="6" y="14" width="20" height="15" rx="4"/><path d="M10 14V9a6 6 0 1 1 12 0v5M16 20v4"/></svg>';
-   add(box,'h2','Settings');
-   add(box,'p',pinSet?'Unlock to change the display, weather and connections.':'Create a PIN to protect your dashboard settings.','note');
-   box.onkeydown=function(e){if(e.key==='Enter')box.querySelector('button').click()};
-   if(!pinSet && !settingsUnlocked){ var setWrap=add(box,'div',undefined,'stack');  field(setWrap,'New PIN','password','newPin','6–12 digits'); field(setWrap,'Confirm PIN','password','confirmPin','Repeat the PIN'); var status=add(setWrap,'div',''); var btn=add(setWrap,'button','Create PIN','btn wide primary'); btn.onclick=function(){var a=document.getElementById('newPin').value; var b=document.getElementById('confirmPin').value; if(!/^\d{6,12}$/.test(a)){status.textContent='PIN must contain 6–12 digits.';status.className='error';return} if(a!==b){status.textContent='PINs do not match.';status.className='error';return} saveJson('/api/settings/set-pin',{new_pin:a},function(r){if(r.ok){status.textContent='PIN saved.';status.className='success'; pinSet=true; opened(r);}else{status.textContent=r.error||'Could not save PIN.';status.className='error';}})}; return; }
- if(pinSet && !settingsUnlocked){ var unlock=add(box,'div',undefined,'stack'); field(unlock,'Enter PIN','password','unlockPin','PIN'); var status2=add(unlock,'div',''); var btn2=add(unlock,'button','Unlock settings','btn wide primary'); btn2.onclick=function(){var pin=document.getElementById('unlockPin').value; saveJson('/api/settings/unlock',{pin:pin},function(r){if(r.ok){opened(r)}else{status2.textContent=r.error||'Wrong PIN.';status2.className='error';}})}; return; }
-
+function gitSettings(pane){
+ var wrap=add(pane,'section',undefined,'github');
+ var header=add(wrap,'div',undefined,'repo-line');
+ var left=add(header,'div'),name=add(left,'b','GitHub'),stamp=add(left,'small','Loading…');
+ var check=button(header,'Check for updates now','btn primary',function(){request(dirty?'savecheck':'check')});
+ var status=add(wrap,'div','','gh-status');status.setAttribute('role','status');
+ var install=button(wrap,'Review','btn',function(){
+   if(install.textContent==='Confirm install')request('install');else{install.textContent='Confirm install';status.textContent='Install '+stage.label+'? This file will run with Termux permissions.'}
+ });
+ var mode='notify',channel='releases',minutes=720,stage=null,token=settingsToken,dirty=false,timer,loaded=false;
+ var choices=add(wrap,'div',undefined,'gh-options');
+ var confirm=add(wrap,'label',undefined,'trust');
+ var trust=add(confirm,'input');trust.type='checkbox';
+ add(confirm,'span','I trust this repository. Selected updates may run with Termux permissions and access dashboard data.');
+ var access=add(wrap,'details',undefined,'gh-access');
+ add(access,'summary','Repository & access');
+ var fields=add(access,'div',undefined,'gh-fields');
+ var repo=field(fields,'Repository URL','text','gitRepo','https://github.com/owner/repo.git');
+ var branch=field(fields,'Branch','text','gitBranch','Auto');
+ var path=field(fields,'Dashboard file','text','gitPath','Auto · fire_dashboard.py');
+ var credential=field(fields,'Private repository token (optional)','password','gitCredential','Read-only access to this repository');
+ credential.autocomplete='new-password';credential.setAttribute('autocapitalize','none');
+ var forgetLine=add(access,'label',undefined,'trust');
+ var forget=add(forgetLine,'input');forget.type='checkbox';
+ add(forgetLine,'span','Remove saved token');
+ var resolved=add(access,'p','','note');
+ add(access,'p','For private repositories, use a fine-grained token limited to this repository with Contents set to Read-only. It stays in private Termux storage.','note');
+ var row=add(wrap,'div',undefined,'gh-end');
+ var hint=add(row,'div',undefined,'note');
+ var save=button(row,'Save settings','btn',function(){request('save')});
+ function edit(){dirty=true;trust.checked=false;enable(false)}
+ function enable(busy){
+   var waiting=busy||!loaded;
+   confirm.hidden=mode!=='auto';
+   var confirmNeeded=mode==='auto'&&!trust.checked;
+   save.disabled=waiting||confirmNeeded||!dirty;
+   check.disabled=waiting||confirmNeeded||updateBusy;
+   check.textContent=busy?'Checking…':dirty?'Save & check now':'Check for updates now';
+   install.hidden=!stage||dirty;install.disabled=busy||updateBusy;
+   install.textContent=stage?'Install v'+stage.version:'Install';
+   fields.querySelectorAll('input').forEach(function(e){e.disabled=waiting});
+   choices.querySelectorAll('button').forEach(function(e){e.disabled=waiting});
+   trust.disabled=forget.disabled=waiting;
+   hint.textContent=dirty?'Unsaved changes':mode==='auto'?'Installs after Settings locks. Checks pause at bedtime.':mode==='notify'?'New updates need your confirmation.':'Use the button above to check manually.'
  }
+ trust.onchange=function(){enable(false)};
+ repo.oninput=branch.oninput=path.oninput=edit;
+ credential.oninput=function(){if(credential.value)forget.checked=false;edit()};
+ forget.onchange=function(){if(forget.checked)credential.value='';edit()};
+ function draw(c){
+   name.textContent=c.repo;
+   repo.value='https://github.com/'+c.repo+'.git';branch.value=c.branch;path.value=c.path;
+   credential.value='';credential.placeholder=c.has_token?'Saved · leave blank to keep':'Read-only token';
+   forgetLine.hidden=!c.has_token;forget.checked=false;
+   mode=c.mode;minutes=c.minutes;channel=c.channel;clear(choices);
+   function pick(title,opts,value,fn){var r=add(choices,'div',undefined,'option');add(r,'strong',title);segments(r,opts,value,fn,title)}
+   pick('Track',[['releases','Releases only'],['both','Releases + commits']],channel,function(v){channel=v;edit()});
+   pick('Updates',[['off','Manual'],['notify','Notify'],['auto','Auto-install']],mode,function(m){mode=m;edit()});
+   pick('Check every',[['15','15 min'],['30','30 min'],['60','1 h'],['360','6 h'],['720','12 h'],['1440','24 h']],String(minutes),function(n){minutes=Number(n);dirty=true;enable(false)});
+   trust.checked=c.mode==='auto';dirty=false;loaded=true
+ }
+ function request(action){
+   clearTimeout(timer);
+   if(token!==settingsToken||tab!=='Settings')return;
+   enable(true);
+   if(action!=='get')status.textContent='Working…';
+   var obj={token:token,action:action,id:stage&&stage.id};
+   if(action==='save'||action==='savecheck'){
+     Object.assign(obj,{mode:mode,channel:channel,repo:repo.value,branch:branch.value,path:path.value,minutes:minutes,trust:trust.checked,credential:credential.value,forget:forget.checked})
+   }
+   if(action==='install')updateBusy=true;
+   saveJson('/api/github',obj,function(c){
+     if(action==='install'){
+       if(c.ok){setTimeout(function(){waitForUpdate(c.target,0)},1200);return}
+       updateBusy=false
+     }
+     if(!document.body.contains(wrap))return;
+     if(!c.ok){status.textContent=c.error||'Could not check GitHub.';enable(false);return}
+     if(action==='save'||action==='savecheck'||!loaded)draw(c);
+     stage=c.pending;
+     resolved.textContent=c.resolved?'Following '+c.resolved:'Leave both fields blank to detect the default branch and dashboard file.';
+     status.textContent=c.busy?(c.channel==='releases'?'Checking published releases…':'Checking releases and dashboard commits…'):c.message;
+     stamp.textContent=(c.checked?'Last check · '+c.checked:'No checks yet')+(c.next_check?'   /   Next · '+c.next_check:'');
+     enable(c.busy);
+     if(c.busy)timer=setTimeout(function(){if(document.body.contains(wrap)&&!dirty)request('get')},950);
+     else checkUpdate()
+   })
+ }
+ enable(true);request('get')
+}
+
+var updatePage='github';
+function renderUpdatePane(pane){
+ var tabs=add(pane,'div',undefined,'update-tabs');
+ var pages={github:add(pane,'div'),local:add(pane,'div'),fire:add(pane,'div')};
+ function show(k){
+  updatePage=k;
+  Object.keys(pages).forEach(function(id){pages[id].hidden=id!==k});
+  if(k==='fire'&&window.displayGuard)window.displayGuard();
+  if(k==='local')checkUpdate()
+ }
+ segments(tabs,[['github','GitHub'],['local','Downloads'],['fire','Fire OS']],updatePage,show,'Update source');
+ gitSettings(pages.github);
+ var local=pages.local;
+ var line=add(local,'div',undefined,'update-version');
+ add(line,'strong','Installed dashboard');add(line,'span','Checking…').id='updateCurrent';
+ add(local,'p','','update-detail').id='updateDetail';
+ add(local,'p','Save fire_dashboard_vNN.py in the Fire tablet’s Download folder. Local files always require your approval.','note');
+ var row=add(local,'div',undefined,'row wrap update-controls');
+ button(row,'Check Downloads','btn',checkUpdate).id='updateCheck';
+ button(row,'Install update','btn primary',installUpdate).id='updateInstall';
+ button(row,'Cancel','btn',function(){updateConfirm='';paintUpdate()}).id='updateCancel';
+ add(pane,'p','','note').id='updateResult';
+ paintUpdate();showFire(pages.fire);show(updatePage)
+}
+
+var handlePin=null,fromTab='Home';
+function showGate(){
+ var root=add(content,'section',undefined,'pin-screen');
+ root.setAttribute('aria-label','Dashboard settings');
+ var top=add(root,'div',undefined,'pin-top');
+ var back=button(top,undefined,'pin-back',close);
+ back.innerHTML='<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 5l-7 7 7 7"/></svg>Back';
+ var clock=add(top,'span',headerTime(new Date()),'pin-clock');
+ var grid=add(root,'div',undefined,'pin-grid'),left=add(grid,'div',undefined,'pin-info');
+ var emblem=add(left,'div',undefined,'pin-icon');emblem.innerHTML=symbol('PIN');
+ var label=add(left,'div','Dashboard settings','pin-label');
+ var title=add(left,'h1');
+ var dots=add(left,'div',undefined,'pin-dots');dots.setAttribute('role','status');
+ var note=add(left,'div','','pin-note');note.setAttribute('aria-live','polite');
+ var right=add(grid,'div',undefined,'pin-pad');
+ var digits='',first='',message='',sending=false;
+ function close(){
+   if(sending)return;
+   if(first){first='';digits='';message='';paint();return}
+   tab=fromTab;lockSettings(false);render()
+ }
+ function paint(){
+   title.textContent=pinSet?'Enter PIN':first?'Confirm PIN':'Create PIN';
+   clear(dots);
+   for(var i=0;i<Math.max(6,digits.length);i++)add(dots,'i',undefined,i<digits.length?'filled':'');
+   dots.setAttribute('aria-label',digits.length+' digits entered');
+   note.textContent=message||(first?'Enter the same PIN again.':pinSet?'Enter your settings PIN to continue.':'Choose a PIN with 6 to 12 digits.');
+   note.className='pin-note'+(message?' pin-error':'');
+   submit.disabled=digits.length<6||sending;
+   submit.firstChild.textContent=sending?'Checking…':pinSet?'Unlock settings':first?'Save PIN':'Continue'
+ }
+ function key(k){
+   if(sending)return;
+   message='';
+   if(k==='Backspace')digits=digits.slice(0,-1);
+   else if(k==='Clear')digits='';
+   else if(k==='Enter'){
+     if(digits.length<6){message='Enter at least 6 digits.';paint();return}
+     if(!pinSet&&!first){first=digits;digits='';paint();return}
+     if(!pinSet&&first!==digits){message='PINs differ. Repeat the first PIN or go back.';digits='';paint();return}
+     sending=true;paint();
+     saveJson('/api/settings/'+(pinSet?'unlock':'set-pin'),pinSet?{pin:digits}:{new_pin:digits},function(r){
+       digits='';sending=false;
+       if(!document.body.contains(root)){if(r.token)saveJson('/api/settings/lock',{token:r.token},function(){});return}
+       if(r.ok){first='';pinSet=true;opened(r);return}
+       message=r.error||'Try again.';paint()
+     });return
+   }else if(digits.length<12&&/^[0-9]$/.test(k))digits+=k;
+   paint()
+ }
+ ['1','2','3','4','5','6','7','8','9','Clear','0','Backspace'].forEach(function(k){
+   var b=button(right,k,'pin-key'+(k.length>1?' pin-fn':''),function(){key(k)});
+   if(k==='Backspace'){b.setAttribute('aria-label','Backspace');b.innerHTML='<svg width="30" height="26" viewBox="0 0 28 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.7"><path d="M11 4h13a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H11L2 12Z M14 9l6 6m-6 0 6-6"/></svg>'}
+ });
+ var submit=button(right,undefined,'pin-submit',function(){key('Enter')});
+ add(submit,'span');add(submit,'span','→','pin-arr').setAttribute('aria-hidden','true');paint();
+ handlePin=function(e){
+   if(e.ctrlKey||e.metaKey||e.altKey)return;
+   if(e.key==='Escape'){e.preventDefault();close();return}
+   if(e.key==='Enter'&&e.target.tagName==='BUTTON'&&!digits)return;
+   if(/^[0-9]$/.test(e.key)||e.key==='Enter'||e.key==='Backspace'||e.key==='Delete'){
+     e.preventDefault();if(!e.repeat)key(e.key==='Delete'?'Clear':e.key)
+   }
+ }
+}
+document.addEventListener('keydown',function(e){if(handlePin)handlePin(e)});
+
+function renderSettings(){
+ if(!settingsUnlocked){showGate();return}
+ var wrap=add(content,'div',undefined,'control-room');
  var head=add(wrap,'div',undefined,'control-head');add(head,'h2','Settings');
  var lock=button(head,'Lock settings','btn small',function(){lockSettings(true)});
  var grid=add(wrap,'div',undefined,'controls-grid');
@@ -2515,7 +3368,7 @@ function renderSettings(){
  panels.forEach(function(t,i){
    var b=button(menu,undefined,section===t?'current':'',function(){
      if(section===t)return;
-     section=t;
+     section=t;content.scrollTop=0;
      Array.prototype.forEach.call(menu.children,function(el){el.className=el===b?'current':''});
      Array.prototype.forEach.call(box.children,function(el,j){el.hidden=j!==i})
    });
@@ -2527,30 +3380,53 @@ function renderSettings(){
  }
  var disp=pane('Display','Customize the dashboard on this browser.');
  var toggle=[['show','Show'],['hide','Hide']];
+ function sub(p,t){add(p,'h3',t,'subhead')}
+ sub(disp,'Startup & navigation');
+ option(disp,'Open on','startup',[['Home','Home'],['Calendar','Calendar'],['Weather','Weather'],['Tracker','Tracker']]);
+ option(disp,'Sidebar','navStyle',[['full','Icons + labels'],['icons','Icons only']]);
+ sub(disp,'Status bar');
+ option(disp,'Date','dateStyle',[['long','Full'],['short','Short'],['off','Hide']]);
  option(disp,'Clock format','clock',[['auto','Device'],['12','12 h'],['24','24 h']]);
- option(disp,'Home layout','layout',[['wide','Wider progress'],['even','Equal tiles']]);
+
  option(disp,'Battery indicator','battery',toggle);
  option(disp,'Refresh animation','motion',[['on','On'],['off','Off']]);
+ motionSettings(disp);
+ sub(disp,'Home & calendar');
+ option(disp,'Home layout','layout',[['wide','Wider progress'],['even','Equal tiles']]);
+ option(disp,'Home habit marks','marks',toggle);
+ option(disp,'Agenda spacing','agenda',[['relaxed','Relaxed'],['compact','Compact']]);
  var weather=pane('Weather','Map centred on Muscat. All forecast times use Gulf Standard Time.');
+ sub(weather,'When Weather opens');
+ option(weather,'Starting layer','layer',[['rain','Rain'],['chance','Precip. %'],['wind','Wind'],['temp','Temperature']]);
+ option(weather,'Map radius','radius',scales);
+ option(weather,'Forecast time','forecast',[['0','Now'],['1','+1 h'],['3','+3 h'],['6','+6 h'],['12','+12 h']]);
+ add(weather,'p','Precipitation probability starts at the next hour when Now is selected.','note');
+ option(weather,'City values','values',toggle);
+ option(weather,'Map colours','intensity',[['soft','Soft'],['normal','Normal'],['bold','Bold']]);
+ sub(weather,'Units');
  option(weather,'Temperature','temp',[['C','°C'],['F','°F']]);
  option(weather,'Wind speed','wind',[['km/h','km/h'],['m/s','m/s'],['mph','mph']]);
- option(weather,'Default radius','radius',scales);
- option(weather,'Default layer','layer',layers);
+
  
  var integrations=pane('Connections','Only fill in the values you want to change. Saved credentials stay hidden.');
- var pinCard=pane('PIN','Settings lock when you leave this screen or after five minutes.');
- var updatesPane=pane('Updates','Manage local dashboard releases.');renderUpdatePane(updatesPane);
+ var pinCard=pane('PIN','Settings also lock when you leave. A new timeout applies the next time you unlock.');
+ option(pinCard,'Lock after','lockAfter',[['60','1 min'],['120','2 min'],['300','5 min']]);
+ sub(pinCard,'Change PIN');
+ var updatesPane=pane('Updates','Fire Dashboard v13 · GitHub updates affect only the dashboard.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
   todoSetup(integrations);
  var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
   field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
 }
- function render(){if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
+ function render(){handlePin=null;document.body.classList.toggle('pin-active',tab==='Settings'&&!settingsUnlocked);if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
  function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
- var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); document.getElementById('date').textContent=d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
- var previous='',manualBusy=false; function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
- var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
+ var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); var pc=document.querySelector('.pin-clock');if(pc)pc.textContent=headerTime(d);document.getElementById('date').textContent=d.toLocaleDateString([],pref.dateStyle==='short'?{weekday:'short',day:'numeric',month:'short'}:{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
+ var previous='',manualBusy=false;
+ window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
+ document.addEventListener('visibilitychange',function(){if(!document.hidden)sync(false)});
+ function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===423){location.replace('/');return} if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
+ var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
 })();</script></body></html>'''
 
 
@@ -2575,7 +3451,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         if self.path == '/':
-            body = HTML.encode()
+            body = (SLEEP_HTML if sleeping.is_set() else HTML).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
@@ -2584,6 +3460,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
+        elif sleeping.is_set() and self.path!='/api/update/health':
+            self._send_json({'sleeping':True},423)
         elif self.path.startswith('/api/month?month='):
             raw = self.path.split('=',1)[1]
             if not re.fullmatch(r'\d{4}-\d{2}', raw):
@@ -2662,6 +3540,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(payload, dict):
             self._send_json({'ok':False,'error':'Invalid request'},400); return
+        if sleeping.is_set() and self.path!='/api/bedtime':
+            self._send_json({'sleeping':True},423)
+            return
+        if self.path=='/api/github':
+            try:
+                result=gh_control(payload)
+            except (ValueError,OSError) as e:
+                self._send_json({'ok':False,'error':str(e)},400)
+                return
+            try:self._send_json(result)
+            finally:
+                if payload.get('action')=='install' and result.get('ok'):
+                    threading.Thread(target=self.server.shutdown,daemon=True).start()
+            return
+        if self.path=='/api/fire/releases':
+            with lock:
+                valid=valid_session(str(payload.get('token','')))
+            if not valid:
+                self._send_json({'ok':False,'error':'Unlock settings first.'},403)
+                return
+            try:
+                self._send_json(fire_info(payload))
+            except (OSError,ValueError):
+                self._send_json({'ok':False,'error':'Could not read the release list.'},503)
+            return
         if self.path=='/api/todo':
             response,status=ms_request(payload)
             self._send_json(response,status)
@@ -2673,7 +3576,27 @@ class Handler(BaseHTTPRequestHandler):
             for t in list(sessions):
                 if not valid_session(t): sessions.pop(t, None)
             token = str(payload.get('token',''))
-            if self.path == '/api/habits/mark':
+            if self.path == '/api/bedtime':
+                if update_started:
+                    status=409; response={'ok':False,'error':'Wait for the update to finish.'}
+                elif type(payload.get('sleep')) is not bool:
+                    status=400; response={'ok':False,'error':'Invalid mode'}
+                else:
+                    try:
+                        if payload['sleep']:
+                            SLEEP_FLAG.touch(mode=0o600)
+                            sleeping.set()
+                            sessions.clear()
+                        else:
+                            SLEEP_FLAG.unlink(missing_ok=True)
+                            sleeping.clear()
+                            last.clear()
+                        response={'ok':True}
+                    except OSError:
+                        status=500; response={'ok':False,'error':'Could not save sleep mode.'}
+            elif sleeping.is_set():
+                status=423; response={'sleeping':True}
+            elif self.path == '/api/habits/mark':
                 try:
                     response = habit_change(payload)
                 except (ValueError, TypeError, OverflowError):
@@ -2766,4 +3689,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     with ThreadingHTTPServer(('127.0.0.1', 8080), Handler) as server:
         print(f'Fire Dashboard v{DASHBOARD_VERSION} running at http://127.0.0.1:8080', flush=True)
+        threading.Thread(target=gh_watch,args=(server,),daemon=True).start()
         server.serve_forever()
