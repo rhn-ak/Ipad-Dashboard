@@ -45,7 +45,21 @@ UPDATE_PENDING = ROOT / 'update_pending.py'
 UPDATE_BACKUP = ROOT / 'update_previous.py'
 UPDATE_STATUS = ROOT / 'update_status.json'
 UPDATE_LIMIT = 4 * 1024 * 1024
-UPDATE_NAME = re.compile(r'fire_dashboard_v([1-9][0-9]{0,5})(?:\s*\([0-9]+\))?\.py')
+# Keep major releases as integers. Quote fixes, e.g. DASHBOARD_VERSION = '14.10'.
+# Order each part numerically so that 14.10 comes after 14.9.
+VERSION_FORMAT = r'[1-9][0-9]{0,5}(?:\.[1-9][0-9]{0,5})?'
+UPDATE_NAME = re.compile(r'fire_dashboard_v('+VERSION_FORMAT+r')(?:\s*\([0-9]+\))?\.py')
+
+
+def version_key(v):
+    if type(v) not in (str,int) or not re.fullmatch(VERSION_FORMAT,str(v)):
+        raise ValueError('Invalid dashboard version.')
+    return tuple(map(int,str(v).split('.')))
+
+
+def version_label(parts):
+    return parts[0] if len(parts)==1 else '.'.join(map(str,parts))
+
 update_guard = threading.Lock()
 update_started = False
 
@@ -56,19 +70,19 @@ def update_candidate():
         candidates = []
         for path in DOWNLOADS.iterdir():
             match = UPDATE_NAME.fullmatch(path.name)
-            if not match or int(match[1]) <= DASHBOARD_VERSION:
+            if not match or version_key(match[1]) <= version_key(DASHBOARD_VERSION):
                 continue
             try:
                 info = path.lstat()
                 if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= UPDATE_LIMIT:
                     continue
-                candidates.append((int(match[1]), info.st_mtime_ns, path.name, info.st_size))
+                candidates.append((version_key(match[1]), info.st_mtime_ns, path.name, info.st_size))
             except OSError:
                 continue
         if not candidates:
             return None, True
         version, modified, name, size = max(candidates)
-        return {'version': version, 'name': name, 'size': size,
+        return {'version': version_label(version), 'name': name, 'size': size,
                 'id': hashlib.sha256(f'{name}:{modified}:{size}'.encode()).hexdigest()}, True
     except OSError:
         return None, False
@@ -102,7 +116,7 @@ UPDATE_WORKER = r"""
 import http.client, json, os, shutil, socket, subprocess, sys, time
 from pathlib import Path
 active, staged, backup, status, log = map(Path, sys.argv[1:6])
-old, target = map(int, sys.argv[6:8])
+old, target = (int(v) if v.isdigit() else v for v in sys.argv[6:8])
 
 def record(state, message):
     tmp = status.with_suffix('.worker-tmp')
@@ -235,14 +249,14 @@ def validate_release(release,name):
         raise ValueError('The new file is not valid Python. No changes made.')
     markers = {}
     for node in tree.body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and type(node.value.value) is int:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and type(node.value.value) in (int,str):
             for item in node.targets:
                 if isinstance(item, ast.Name) and item.id in ('DASHBOARD_VERSION', 'DASHBOARD_UPDATE_PROTOCOL'):
                     markers[item.id] = node.value.value
     version=markers.get('DASHBOARD_VERSION',0)
-    if not 0<version<1000000 or markers.get('DASHBOARD_UPDATE_PROTOCOL')!=DASHBOARD_UPDATE_PROTOCOL:
+    if markers.get('DASHBOARD_UPDATE_PROTOCOL')!=DASHBOARD_UPDATE_PROTOCOL:
         raise ValueError('This file is not a compatible dashboard release.')
-    return version
+    return version_label(version_key(version))
 
 
 def stage_release(release,candidate):
@@ -546,6 +560,7 @@ def calendar_data(month=None, url=None):
         if isinstance(end, dt.datetime) and end.tzinfo is None:
             end = end.replace(tzinfo=now.tzinfo)
         agenda.append({
+            'id': hashlib.sha256(str(e.get('UID') or e.get('SUMMARY','')).encode()).hexdigest()[:24],
             'name': str(e.get('SUMMARY', 'Untitled event')),
             'when': label,
             'sort': key,
@@ -612,7 +627,7 @@ def trello_data():
             {
                 'name': l['name'],
                 'cards': [
-                    {'name': c['name'], 'due': c.get('due'), 'done': c.get('dueComplete', False)}
+                    {'name': c['name'], 'id':c.get('id',''), 'due': c.get('due'), 'done': c.get('dueComplete', False)}
                     for c in sorted(cards, key=lambda c: c.get('pos', 0)) if c['idList'] == l['id']
                 ]
             }
@@ -660,6 +675,111 @@ WEATHER_KEYS = {'temp':'temperature_2m','code':'weather_code','day':'is_day',
                 'wind':'wind_speed_10m','direction':'wind_direction_10m',
                 'gust':'wind_gusts_10m','rain':'rain','showers':'showers',
                 'humidity':'relative_humidity_2m','chance':'precipitation_probability'}
+
+
+# Faith data is requested only from the open tab. Check-ins never leave the browser.
+FAITH_CACHE = ROOT / 'faith_cache.json'
+faith_cache = read_json(FAITH_CACHE)
+faith_lock = threading.Lock()
+faith_flights = {}
+GST = dt.timezone(dt.timedelta(hours=4))
+FAITH_CITIES = {p[0]:p[1:] for p in [MUSCAT]+REGIONS[500]+REGIONS[5000]
+                if p[0] in ('Muscat','Nizwa','Sohar','Salalah','Sur')}
+READINGS = {
+    'old':['Psalm 23:1','Proverbs 3:5-6','Isaiah 40:31','Psalm 46:1','Micah 6:8','Psalm 119:105',
+           'Joshua 1:9','Psalm 27:1','Proverbs 16:3','Isaiah 41:10','Psalm 34:8','Psalm 121:1-2',
+           'Proverbs 15:1','Psalm 37:5','Numbers 6:24-26','Psalm 19:14','Psalm 56:3','Psalm 100:5',
+           'Psalm 90:12','Ecclesiastes 3:1','Psalm 133:1','Isaiah 26:3','Psalm 118:24','Psalm 51:10',
+           'Proverbs 17:17','Psalm 139:14','Isaiah 43:2','Psalm 62:1','Proverbs 4:23','Psalm 145:9','Psalm 16:8'],
+    'new':['Matthew 5:9','John 14:27','Romans 12:12','Philippians 4:13','John 15:12','Matthew 6:34',
+           'Romans 15:13','1 Corinthians 13:4','Galatians 5:22-23','Hebrews 11:1','Matthew 11:28',
+           '1 Peter 5:7','James 1:19','Romans 12:21','Luke 6:31','Matthew 5:16','Colossians 3:14',
+           'John 8:12','Ephesians 4:32','Philippians 4:6-7','Romans 8:28','John 3:16','Matthew 7:12',
+           '2 Timothy 1:7','1 John 4:19','James 1:5','Romans 12:2','John 13:35','Hebrews 13:16',
+           'Matthew 22:39','1 Thessalonians 5:16-18']
+}
+
+
+def faith_clock(value):
+    if 'T' in value:
+        t=dt.datetime.fromisoformat(value).astimezone(GST)
+        return t.hour*60+t.minute
+    t=dt.datetime.strptime(value.split()[0],'%H:%M')
+    return t.hour*60+t.minute
+
+
+def faith_fetch(kind, day, city, variant, method):
+    iso=day.isoformat()
+    lat,lon=FAITH_CITIES[city]
+    if kind=='islam':
+        stamp=day.strftime('%d-%m-%Y')
+        url='https://api.aladhan.com/v1/timings/'+stamp+'?'+urlencode(
+            dict(latitude=lat,longitude=lon,method=method,school=int(variant=='hanafi')))
+        response=json.loads(fetch(url))['data']
+        if response['date']['gregorian']['date']!=stamp or response['meta']['timezone']!='Asia/Muscat':
+            raise ValueError()
+        timings=response['timings']
+        h=response['date']['hijri']
+        return dict(times=[faith_clock(timings[k]) for k in ('Fajr','Dhuhr','Asr','Maghrib','Isha')],
+                    rise=faith_clock(timings['Sunrise']),sunset=faith_clock(timings['Sunset']),
+                    calendar=f"{int(h['day'])} {h['month']['en']} {int(h['year'])} AH",
+                    event=' · '.join(h.get('holidays',[])[:2])[:90])
+    if kind=='judaism':
+        base='https://www.hebcal.com/'
+        z=json.loads(fetch(base+'zmanim?'+urlencode(dict(cfg='json',latitude=lat,longitude=lon,tzid='Asia/Muscat',date=iso))))
+        if z['date']!=iso:raise ValueError()
+        h=json.loads(fetch(base+'converter?cfg=json&date='+iso+'&g2h=1'))
+        t=z['times']
+        return dict(times=[faith_clock(t[k]) for k in ('sunrise','minchaGedola',method)],
+                    sunset=faith_clock(t['sunset']),shema=faith_clock(t['sofZmanShma'+variant]),
+                    calendar=f"{int(h['hd'])} {h['hm']} {int(h['hy'])}",
+                    event=' · '.join(h.get('events',[])[:2])[:90])
+    n=day.toordinal()
+    if variant=='both':variant=('old','new')[n%2];n//=2
+    ref=READINGS[variant][n%len(READINGS[variant])]
+    result=json.loads(fetch('https://bible-api.com/'+quote(ref.replace(' ','+'),safe='+:')+'?translation='+method))
+    text=' '.join(result['text'].split())
+    if not text or result.get('translation_id',method)!=method:raise ValueError()
+    return dict(reference=result.get('reference') or ref,verse=text[:900],testament=variant)
+
+
+def faith_data(p):
+    kind=p.get('kind');city=p.get('city');variant=p.get('variant');method=p.get('method')
+    allowed={'islam':(('standard','hanafi'),('3','4','1','8')),
+             'judaism':(('', 'MGA'),('tzeit85deg','tzeit42min','tzeit72min')),
+             'christianity':(('old','new','both'),('web','kjv'))}
+    if not all(isinstance(x,str) for x in [kind,city,variant,method,p.get('date')]):raise ValueError()
+    day=dt.date.fromisoformat(p['date'])
+    if (kind not in allowed or city not in FAITH_CITIES or variant not in allowed[kind][0]
+            or method not in allowed[kind][1] or not -6<=(day-dt.datetime.now(GST).date()).days<=1):
+        raise ValueError()
+    key='|'.join((kind,day.isoformat(),city if kind!='christianity' else '',variant,method))
+    with faith_lock:
+        old=faith_cache.get(key)
+        age=time.time()-old['at'] if old else float('inf')
+        if old and (0<=age<60 or (0<=age<86400 and p.get('refresh') is not True)):
+            return dict(ok=True,cached=True,**old)
+        pending=faith_flights.get(key)
+        if not pending:faith_flights[key]=threading.Event()
+    if pending:
+        pending.wait(18)
+        with faith_lock:
+            if key in faith_cache:return dict(ok=True,cached=True,**faith_cache[key])
+        return dict(ok=False)
+    try:
+        data=faith_fetch(kind,day,city,variant,method)
+        if sleeping.is_set():return dict(ok=False)
+        fresh=dict(at=time.time(),data=data)
+        with faith_lock:
+            faith_cache[key]=fresh
+            for k in sorted(faith_cache,key=lambda x:faith_cache[x]['at'])[:-80]:faith_cache.pop(k)
+            try:save_json(FAITH_CACHE,faith_cache)
+            except OSError:pass
+        return dict(ok=True,**fresh)
+    except Exception:
+        return dict(ok=True,cached=True,stale=True,**old) if old else dict(ok=False)
+    finally:
+        with faith_lock:faith_flights.pop(key).set()
 
 
 def weather_point(place, forecast):
@@ -795,7 +915,7 @@ class MSNoRedirect(HTTPRedirectHandler):
         return None
 
 
-def ms_http(url, fields=None, bearer=None, body=None):
+def ms_http(url, fields=None, bearer=None, body=None, method=None):
     headers = {'Accept':'application/json','User-Agent':'FireDashboard/10'}
     data = None
     if fields is not None:
@@ -805,7 +925,7 @@ def ms_http(url, fields=None, bearer=None, body=None):
     if body is not None:
         headers['Content-Type'] = 'application/json'
         data = json.dumps(body).encode()
-    req = Request(url, data=data, headers=headers)
+    req = Request(url, data=data, headers=headers, method=method)
     try:
         with build_opener(MSNoRedirect()).open(req,timeout=10) as res:
             return json.loads(res.read(4_000_000))
@@ -905,7 +1025,7 @@ def ms_url():
 def ms_item(row):
     due=row.get('dueDateTime') or {}
     raw=due.get('dateTime') or ''
-    if not raw or row.get('status')=='completed':
+    if not raw:
         return None
     try:
         value=dt.datetime.fromisoformat(raw.replace('Z','+00:00'))
@@ -913,7 +1033,9 @@ def ms_item(row):
             value=value.replace(tzinfo=dt.timezone.utc)
         if value.tzinfo:
             value=value.astimezone()
-        return {'id':row['id'],'title':row.get('title') or 'Task','date':value.date().isoformat()}
+        done=row.get('status')=='completed'
+        if done and (not config.get('sync_done') or value.date()!=dt.date.today()):return None
+        return {'id':row['id'],'title':row.get('title') or 'Task','date':value.date().isoformat(),'done':done}
     except ValueError:
         return None
 
@@ -1013,6 +1135,20 @@ def ms_command(payload, session):
             raise TodoError('Refresh the available lists.')
         ms_select(choice)
         return ms_info()
+    if action=='complete':
+        ident=payload.get('id')
+        target=payload.get('done')
+        today=dt.date.today().isoformat()
+        item=next((i for i in ms_view.get('tasks',[]) if i['id']==ident and i['date']==today),None)
+        if (not config.get('sync_done') or not ms_account.get('list') or not item or type(target)!=bool or
+                payload.get('date')!=today or not isinstance(ident,str) or ident in ('.','..')):
+            raise TodoError('Refresh your tasks before checking this item.')
+        if item.get('done',False)!=target:
+            status='completed' if target else 'notStarted'
+            reply=ms_http(ms_url()+'/'+quote(ident,safe=''),bearer=ms_access(),body={'status':status},method='PATCH')
+            if reply.get('status')!=status:raise TodoError('Refresh to check whether the task changed.')
+            item['done']=target
+        return {'ok':True,'todo':dict(ms_view,sync_done=True)}
     if action=='add':
         title=payload.get('title')
         if not isinstance(title,str) or not 0<len(title.strip())<=255:
@@ -1037,9 +1173,20 @@ def ms_request(payload):
     session=str(payload.get('token',''))
     try:
         with ms_lock:
-            if payload.get('action')!='add' and not valid_session(session):
+            if payload.get('action') not in ('add','complete') and not valid_session(session):
                 return {'ok':False,'error':'Unlock Settings first.'},403
+            if payload.get('action')=='sync_done':
+                global ms_last,ms_view
+                flag=payload.get('enabled')
+                if type(flag)!=bool:raise TodoError('Invalid completion option.')
+                with lock:
+                    save_json(CONFIG,dict(config,sync_done=flag))
+                    config['sync_done']=flag
+                    if not flag:ms_view=dict(ms_view,tasks=[x for x in ms_view.get('tasks',[]) if not x.get('done')])
+                    ms_last=-1e9
+                return {'ok':True,'todo':dict(ms_view,sync_done=flag)},200
             result=ms_command(payload,session)
+            if 'todo' in result:result['todo']=dict(result['todo'],sync_done=bool(config.get('sync_done')))
         if payload.get('action') in ('poll','select','lists') and result.get('connected'):
             threading.Thread(target=ms_sync,daemon=True).start()
         return result,200
@@ -1295,7 +1442,7 @@ def gh_filename(entries, path=''):
     expected=path.split('/')[-1] or 'fire_dashboard.py'
     if expected in names:return expected
     return max((n for n in names if UPDATE_NAME.fullmatch(n)),
-               key=lambda x:int(UPDATE_NAME.fullmatch(x)[1]),default='')
+               key=lambda x:version_key(UPDATE_NAME.fullmatch(x)[1]),default='')
 
 
 def gh_path(repo,ref,configured):
@@ -1572,11 +1719,11 @@ def gh_scan(c):
                     raise ValueError('Release digest mismatch.')
                 version=validate_release(code,c['path'])
                 seen[kind]=key
-                if version<DASHBOARD_VERSION or ident==GH_HASH or ident==c.get('attempted'):
+                if version_key(version)<version_key(DASHBOARD_VERSION) or ident==GH_HASH or ident==c.get('attempted'):
                     continue
                 # Higher version wins. Prefer the branch for same-version changes.
                 info=dict(key=key,id=ident,label=label,version=version)
-                choices.append((version,kind=='Commit',info,code))
+                choices.append((version_key(version),kind=='Commit',info,code))
             except HTTPError as e:
                 if e.code!=404: raise
                 issues.append(label+' has no matching file.')
@@ -1628,7 +1775,7 @@ def gh_apply(ident):
     code=GH_STAGE.read_bytes()
     if hashlib.sha256(code).hexdigest()!=ident or validate_release(code,'fire_dashboard.py')!=item['version']:
         raise ValueError('The staged file changed. Check GitHub again.')
-    if item['version']<DASHBOARD_VERSION or ident==GH_HASH:
+    if version_key(item['version'])<version_key(DASHBOARD_VERSION) or ident==GH_HASH:
         raise ValueError('The running version already covers this file.')
     with update_guard:
         if update_started or sleeping.is_set() or Path(__file__).resolve()!=ACTIVE_SCRIPT.resolve():
@@ -2392,7 +2539,64 @@ body.compact-agenda .agenda-card{margin-bottom:6px}
 .github .release-line button{font-size:14px;font-weight:600;min-height:43px;white-space:normal}
 .panel-buttons{display:flex;gap:6px;flex-wrap:wrap}
 .release-line button[hidden]{display:none!important}
-</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg></button><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
+/* Tap targets and grouped header controls */
+.top-actions{flex-shrink:0}.bar-pair{display:flex;align-items:center;gap:7px}
+.topbar #moon,.topbar #refreshBtn{display:flex;align-items:center;justify-content:center;gap:7px;min-width:45px;width:auto;height:45px;padding:0 13px;font-size:15px;font-weight:600;border-radius:12px;line-height:1}
+.bar-pair svg{width:22px;height:22px;flex:none}.bar-pair .refresh-icon{display:flex;margin:0}
+body.bar-icons #moon,body.bar-icons #refreshBtn{padding:0;width:45px}
+.bar-icons .bar-pair .bar-word{position:absolute;overflow:hidden;clip:rect(0,0,0,0);height:1px;width:1px}
+.header-left{min-width:0}.topbar .date{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:920px){.topbar .date{display:none}.bar-pair{gap:5px}.topbar #moon,.topbar #refreshBtn{padding:0 8px;font-size:14px}}
+@media(max-width:700px){.topbar .clock{font-size:24px}.bar-pair svg{width:19px;height:19px}.topbar .update-badge{font-size:12px;padding:6px}.topbar .header-left{gap:6px}}
+@media(max-width:600px){.topbar .battery{display:none!important}.topbar #moon,.topbar #refreshBtn{font-size:13px;gap:4px;padding:0 6px}.topbar{padding:6px;flex-wrap:wrap}.topbar .bar-pair #refreshLabel{display:inline!important}}
+@media(max-width:430px){.topbar .clock{font-size:20px}.topbar .bar-pair{gap:4px}.top-actions{margin-left:auto}}
+button.tap-row{display:block;text-align:left;cursor:pointer;color:inherit;background:none;border:0;width:100%;font:inherit;line-height:1.22;border-bottom:1px solid var(--line);min-height:45px;touch-action:manipulation}
+.home-schedule button.tap-row{display:flex;min-height:45px}.home-tasks button.tap-row{padding:7px 0}
+.tap-row:active{background-color:#233149}.tap-row[aria-pressed=true],.tap-row[aria-pressed=true] *,.is-finished,.is-finished *{color:#929ba9!important;text-decoration:line-through;text-decoration-thickness:1px}
+.tap-row[aria-pressed=true] .schedule-name{border-color:#59616c!important}.is-finished .timed-block{background:#323841!important;border-color:#747983!important}.task-row:before,.home-tasks .task-title:before{display:none!important}
+.tap-row:focus-visible,.prayer-row:focus-visible,.faith-week button:focus-visible{outline:2px solid #a6cbff;outline-offset:-2px}
+.tap-row.saving{opacity:.7}.faith-options .segments,.faith-choice .segments{flex-wrap:wrap}
+.faith-inputs{display:flex;flex-wrap:wrap;gap:12px;margin:16px 0}.faith-inputs label{color:#ced9eb;flex:1;min-width:105px}
+.faith-inputs input{width:100%;color-scheme:dark;padding:8px;margin-top:7px;background:#111722;color:white;border-radius:10px;font:inherit;border:1px solid #364962;min-height:44px}
+.faith-view{height:100%;display:grid;grid-template-rows:auto minmax(303px,1fr) auto auto;gap:clamp(8px,1.7vh,18px);font-variant-numeric:tabular-nums}
+.faith-heading,.faith-now,.faith-list-head,.faith-foot{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.faith-heading{padding:1px 4px}.faith-heading h2{font-size:clamp(21px,3.9vh,32px);margin:0 0 3px;letter-spacing:-.3px}
+.faith-muted,.faith-foot,.faith-event{color:#b1bdcf;font-size:14px}.faith-right{text-align:right}.faith-right b{display:block;font-size:17px;margin-bottom:3px;color:#d4e7ff}
+.faith-board{display:grid;grid-template-columns:minmax(0,1.46fr) minmax(280px,1fr);gap:13px;min-height:0}
+.faith-hero,.faith-list,.faith-week{border:1px solid #303b4b;border-radius:20px;overflow:hidden;min-width:0}
+.faith-hero{background:#19283e;display:flex;flex-direction:column}
+.faith-now{padding:clamp(13px,2.6vh,30px) 21px 0}.faith-now small{font-size:12px;letter-spacing:1.7px;font-weight:700;color:#c0d5f2}
+.faith-now strong{display:block;font-size:clamp(25px,3.35vw,46px);line-height:1.14;letter-spacing:-.7px;margin-top:4px}
+.faith-now .faith-right strong{color:#ffe4b5}.faith-sky,.faith-empty{min-height:95px;flex:1;position:relative}.faith-empty{display:flex;align-items:center;justify-content:center;text-align:center;padding:14px;color:#ced9eb}
+.horizon{position:absolute;inset:0;width:100%;height:100%}
+.faith-desc{background:#151e2d;padding:13px 20px 17px;color:#d9e4f5;line-height:1.45;overflow:auto;max-height:39%;font-size:16px}
+.faith-desc>b{display:block;font-size:14px;color:#f8d9aa;margin-bottom:4px}.faith-extra{display:grid;grid-template-columns:auto 1fr auto auto;align-items:center;gap:10px}
+.faith-extra span{color:#aec0da;font-size:14px}.faith-extra b{font-size:18px;color:white}.faith-event{margin-top:6px}
+.faith-list{display:flex;flex-direction:column;padding:clamp(13px,2.8vh,24px);gap:4px;background:#171b23}
+.faith-list-head strong{font-size:clamp(17px,2vw,22px)}.faith-list-head b{color:#96e7c4;font-size:17px}
+.faith-bar{background:#35404e;height:4px;border-radius:3px;margin:8px 0 6px;flex:none}
+.faith-bar>div{height:100%;background:#8adfbb;border-radius:3px}
+.prayer-row{min-height:40px;cursor:pointer;display:flex;flex:1;min-width:0;align-items:center;gap:10px;padding:3px 11px;text-align:left;font:inherit;font-weight:600;font-size:clamp(16px,1.85vw,22px);background:transparent;color:#e4ecf9;border-radius:12px;border:1px solid transparent}
+.prayer-row b{margin-left:auto;font-weight:600;white-space:nowrap}.prayer-row .prayer-icon{display:flex;color:#96b9e8}
+.prayer-row.next{background:#263c59;border-color:#43648e}.prayer-row.next b{color:#ffdfad}.prayer-row.recorded{color:#92b5a9;background:#1c2b2d;border-color:#2b4845}
+.prayer-row.recorded .prayer-icon{color:#86e2b7}.prayer-row small{color:#a7b8ce;font-size:12px;display:block;margin-top:3px;font-weight:400}
+.faith-week{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));background:#171b23;padding:6px;gap:4px;border-radius:16px}
+.faith-week button{background:transparent;color:#c4d1e4;border:1px solid transparent;font:inherit;font-weight:600;font-size:15px;min-width:0;padding:10px 0;cursor:pointer;border-radius:11px}
+.faith-week button.selected{background:#253b56;color:#e8f3ff;border-color:#46668e}.faith-dots{display:flex;justify-content:center;gap:4px;margin-top:9px}
+.faith-dots i{width:9px;height:5px;background:#445269;border-radius:3px}.faith-dots i.marked{background:#85e2b6}
+.faith-foot{padding:0 5px;font-size:13px}
+@media(max-height:560px),(max-width:850px){
+.faith-view{grid-template-rows:auto minmax(258px,1fr) auto auto;gap:7px}.faith-heading h2{font-size:20px}.faith-muted,.faith-foot{font-size:12px}
+.faith-list{gap:1px;padding:10px}.faith-board{gap:8px;grid-template-columns:minmax(0,1.4fr) minmax(235px,1fr)}
+.faith-now{padding:10px 13px 0}.faith-now small{font-size:10px}.faith-now strong{font-size:23px}.faith-desc{font-size:14px;padding:7px 12px 10px}
+.faith-extra{gap:6px}.faith-extra span{font-size:12px}.faith-extra b{font-size:15px}
+.faith-week{padding:4px}.faith-week button{padding:6px 0;font-size:13px}.faith-dots{margin-top:5px;gap:3px}.faith-dots i{height:4px;width:7px}
+.prayer-row{padding:3px 6px;gap:6px;font-size:16px}.faith-bar{margin:5px 0}.faith-right b{font-size:15px}
+}
+@media(max-width:680px),(orientation:portrait){
+.faith-view{height:auto;min-height:100%;grid-template-rows:auto auto auto auto}.faith-board{display:flex;flex-direction:column}.faith-hero{min-height:273px}.faith-sky{min-height:140px}.faith-list{min-height:302px}.faith-foot{flex-wrap:wrap}.faith-week button{font-size:12px}.faith-dots i{width:5px}.faith-dots{gap:2px}.faith-now strong{font-size:23px}.faith-week{gap:1px}.faith-desc{max-height:170px}.faith-heading h2{font-size:18px}
+}
+</style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><div class="bar-pair"><button class="btn small" id="refreshBtn" aria-label="Refresh" title="Refresh"><span class="refresh-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></span><span id="refreshLabel" class="bar-word" aria-live="polite">Refresh</span></button><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg><span class="bar-word">Sleep</span></button></div></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
 <h2 id="bedTitle">Ready for sleep?</h2>
 <p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
 <p>If the display is off, use the power button first. Camera and motion detection stay under WallPanel’s control.</p>
@@ -2441,6 +2645,10 @@ function symbol(name){
  Home:'<path d="M3 10 12 3l9 7v11h-6v-7H9v7H3Z"/>',
  Calendar:'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M7 14h2m3 0h2m3 0h1M7 17h2m3 0h2"/>',
  Weather:'<path d="M6 20a4 4 0 1 1 1-8 6 6 0 0 1 11-1 4.5 4.5 0 0 1 0 9ZM4 9a4 4 0 0 1 7-3M7 2v1M2 4l1 1m-2 4h1m11-5-1 1"/>',
+ Faith:'<path d="M2 17h20M5 21h14M6 17a6 6 0 0 1 12 0M12 3v4m-8 1 2 2m14-2-2 2"/>',
+ Rise:'<path d="M2 17h20M4 21h16M6 17a6 6 0 0 1 12 0M12 3v4m-8 1 2 2m14-2-2 2"/>',
+ Sun:'<circle cx="12" cy="12" r="4.5"/><path d="M12 1v3M12 20v3M1 12h3M20 12h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/>',
+ Night:'<path d="M21 14a9 9 0 1 1-11-11 9 9 0 0 0 11 11Z"/>',
  Timeline:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
  Tracker:'<path d="m5 12 5 5 9-11"/><circle cx="12" cy="12" r="10"/>',
  Trello:'<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 8v8m4-8v4m4-4v6"/>',
@@ -2455,7 +2663,7 @@ function symbol(name){
 }
 
 document.getElementById('settingsBtn').innerHTML=symbol('Settings');
-function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');var oldY=nav.scrollTop;clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));add(b,'span',undefined,'tabicon').innerHTML=symbol(t);add(b,'span',t);b.title=t;b.setAttribute('aria-label',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;if(t==='Weather')enterWeather();content.scrollTop=0;render()}});
+function renderTabs(){var sb=document.getElementById('settingsBtn');sb.className='btn settings-shortcut'+(tab==='Settings'?' active':'');sb.setAttribute('aria-pressed',tab==='Settings'?'true':'false');var oldY=nav.scrollTop;clear(nav);tabs.forEach(function(t){var b=add(nav,'button',undefined,'tabbtn'+(t===tab?' active':''));add(b,'span',undefined,'tabicon').innerHTML=symbol(t);add(b,'span',t);b.title=t;b.setAttribute('aria-label',t);b.onclick=function(){if(tab==='Settings'&&t!=='Settings'){lockSettings(false)}tab=t;if(t==='Faith')faithOffset=0;if(t==='Weather')enterWeather();content.scrollTop=0;render()}});
  nav.scrollTop=oldY;
  if(nav.dataset.active!==tab){
    nav.dataset.active=tab;var active=nav.querySelector('.active');
@@ -2467,14 +2675,244 @@ var miniMonth=new Date();miniMonth=new Date(miniMonth.getFullYear(),miniMonth.ge
 function todayEntries(d){var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1),today=dateKey(now);return (d.agenda||[]).filter(function(e){if(e.all_day)return e.day===today||(e.start<=today&&e.end&&e.end>today);if(!e.start)return false;var a=new Date(e.start),b=new Date(e.end||e.start);return a<de&&(b>ds||a>=ds)});}
 function eventColor(e,i){var colors=[['#9bc3ff','#294a72'],['#82e4b3','#28513f'],['#ffbc79','#69462b'],['#c7a5ff','#4e3869'],['#ff9299','#67333e'],['#7bd8df','#254f57']];if(e.color&&/^#[0-9a-f]{6}$/i.test(e.color))return [e.color,'#252a34'];return colors[i%colors.length];}
 // Preferences stay in this browser. The PIN and all connections stay on the server.
-var defaults={clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
+var defaults={barStyle:'both',faith:'off',faithCity:'Muscat',asr:'standard',method:'3',shema:'',nightfall:'tzeit85deg',testament:'both',bible:'web',prayer0:'07:00',prayer1:'12:00',prayer2:'19:00',clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
 var pref={}, section='Display';
 try{pref=JSON.parse(localStorage.getItem('fire_display_v7')||'{}')||{}}catch(e){}
 Object.keys(defaults).forEach(function(k){if(typeof pref[k]!=='string')pref[k]=defaults[k]});
+var faithLabels={islam:'Islam',christianity:'Christianity',judaism:'Judaism'};
+var faithRows={islam:['Fajr','Dhuhr','Asr','Maghrib','Isha'],christianity:['Morning prayer','Midday prayer','Evening prayer'],judaism:['Shacharit','Mincha','Maariv']};
+var faithOffset=0,faithStore={},faithPending={},prayerLog={},doneLog={},taskPending={};
+try{prayerLog=JSON.parse(localStorage.getItem('fire_prayers_v1')||'{}')||{};doneLog=JSON.parse(localStorage.getItem('fire_done_v1')||'{}')||{}}catch(e){}
+function faithNow(){var n=new Date();return new Date(n.getTime()+240*60000)}
+function gulfDate(offset){return new Date(faithNow().getTime()+offset*86400000).toISOString().slice(0,10)}
+function faithTime(t){return t==null?'—':headerTime(new Date(2000,0,1,0,t))}
+function faithParams(day){
+ var k=pref.faith;
+ return {kind:k,date:day,city:pref.faithCity,variant:k==='islam'?pref.asr:k==='judaism'?pref.shema:pref.testament,
+ method:k==='islam'?pref.method:k==='judaism'?pref.nightfall:pref.bible}
+}
+function faithRead(day,force){
+ var request=faithParams(day),key=JSON.stringify(request),old=faithStore[key];
+ if(!faithPending[key]&&(force||!old||Date.now()-old.seen>(old.ok?6*3600000:120000))){
+   faithPending[key]=true;request.refresh=!!force;
+   var x=new XMLHttpRequest();x.open('POST','/api/faith');x.timeout=21000;x.setRequestHeader('Content-Type','application/json');
+   function got(r){
+     delete faithPending[key];if(!r.ok&&old&&old.ok){r=old;r.stale=true}
+     r.seen=Date.now();faithStore[key]=r;
+     if(tab==='Faith'&&JSON.stringify(faithParams(day))===key)renderQuiet()
+   }
+   x.onload=function(){var r={};try{r=JSON.parse(x.responseText)}catch(e){}got(r)};
+   x.onerror=x.ontimeout=function(){got({ok:false})};x.send(JSON.stringify(request))
+ }
+ return old
+}
+function faithTabs(){
+ tabs=tabs.filter(function(t){return t!=='Faith'});
+ if(faithRows[pref.faith])tabs.splice(tabs.indexOf('Tracker'),0,'Faith');
+ else if(pref.startup==='Faith')pref.startup='Home'
+}
+function saveView(){
+ var note=document.getElementById('prefNote');
+ try{localStorage.setItem('fire_display_v7',JSON.stringify(pref));if(note){note.textContent='Saved on this browser';note.className='success'}}
+ catch(e){if(note){note.textContent='Storage unavailable · Changes last until reload';note.className='error'}}
+}
+function faithSettings(pane){
+ var opts=add(pane,'div',undefined,'option faith-choice');add(opts,'strong','Faith tab');
+ var extra=add(pane,'div',undefined,'faith-options');
+ function draw(){
+   clear(extra);var k=pref.faith;
+   if(!faithRows[k]){add(extra,'p','Choose a tradition to show the tab. Turning it off keeps your check-ins and stops requests.','note');return}
+   if(k!=='christianity')option(extra,'Location','faithCity',['Muscat','Sohar','Nizwa','Sur','Salalah'].map(function(v){return [v,v]}));
+   if(k==='islam'){
+     option(extra,'Asr school','asr',[['standard','Standard'],['hanafi','Hanafi']]);
+     option(extra,'Calculation','method',[['3','MWL'],['4','Umm al-Qura'],['1','Karachi'],['8','Gulf']]);
+     add(extra,'p','Standard uses the Shafi‘i, Maliki and Hanbali Asr calculation. MWL is the Muslim World League. AlAdhan times and Hijri dates can differ from local mosque times and moon sightings.','note')
+   }else if(k==='judaism'){
+     option(extra,'Latest Shema','shema',[['','Gra'],['MGA','Magen Avraham']]);
+     option(extra,'Nightfall','nightfall',[['tzeit85deg','8.5°'],['tzeit42min','+42 min'],['tzeit72min','+72 min']]);
+     add(extra,'p','Hebcal shows sunrise for Shacharit, earliest Mincha and your chosen nightfall for Maariv. These are reference times. Check local practice with your community.','note')
+   }else{
+     option(extra,'Reading plan','testament',[['old','Old Testament'],['new','New Testament'],['both','Alternate']]);
+     option(extra,'Translation','bible',[['web','World English'],['kjv','King James']]);
+     var line=add(extra,'div',undefined,'faith-inputs'),warn=add(extra,'div','','note');warn.setAttribute('role','status');
+     var inputs=['Morning','Midday','Evening'].map(function(title,i){
+       var label=add(line,'label',title),field=add(label,'input');field.type='time';field.value=pref['prayer'+i];
+       field.onchange=function(){
+         var a=inputs.map(function(x){return x.value});
+         if(!a[0]||!a[1]||!a[2]||a[0]>=a[1]||a[1]>=a[2]){warn.textContent='Enter three times in order to save.';return}
+         warn.textContent='';a.forEach(function(t,j){pref['prayer'+j]=t});saveView()
+       };return field
+     });
+     add(extra,'p','Choose personal prayer times in Oman time. The daily reading rotates through a short selection from Bible API.','note')
+   }
+   add(extra,'p','Tap a prayer to mark it or undo it. Your seven-day view uses Oman dates. Check-ins stay in this browser.','note')
+ }
+ segments(opts,[['off','Off'],['islam','Islam'],['christianity','Christianity'],['judaism','Judaism']],pref.faith,function(k){
+    pref.faith=k;faithOffset=0;faithTabs();saveView();renderTabs();draw()
+ },'Faith tab');draw()
+}
+function prayerKey(day){return pref.faith+'|'+day}
+function prayerCount(day){var a=prayerLog[prayerKey(day)]||{};return faithRows[pref.faith].filter(function(t){return a[t]}).length}
+function faithArt(times,min,next,history){
+ function pos(t){var u=t/1440;return [22+516*u,150-109*Math.sin(Math.PI*u)]}
+ var path='';for(var i=0;i<=72;i++)path+=(i?' L':'M')+pos(i*20).join(' ');
+ var p=pos(min),night=min<355||min>=1110;
+ var svg='<svg class="horizon" viewBox="0 0 560 196" preserveAspectRatio="none" aria-hidden="true"><defs>'+
+ '<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#19283e"/><stop offset=".55" stop-color="'+(night?'#24395f':'#345887')+'"/><stop offset="1" stop-color="'+(night?'#536590':'#cf9371')+'"/></linearGradient>'+
+ '<radialGradient id="halo"><stop stop-color="#ffdd9a" stop-opacity=".48"/><stop offset="1" stop-color="#ffdd9a" stop-opacity="0"/></radialGradient>'+
+ '<linearGradient id="edge"><stop stop-color="#c4d7f1"/><stop offset=".5" stop-color="#ffdc9d"/><stop offset="1" stop-color="#a4c8ff"/></linearGradient></defs>'+
+ '<rect width="560" height="196" fill="url(#sky)"/>';
+ for(var j=1;j<45;j++)svg+='<circle cx="'+(j*119%559)+'" cy="'+(j*j*17%123)+'" r="'+(j%3===1?1:.55)+'" fill="#fff" opacity="'+(night ? .54 : .24)+'"/>';
+ svg+='<path d="M0 144L47 119L81 130L135 105L173 116L216 137L251 130L322 143L377 126L425 133L489 107L533 128L560 118V196H0Z" fill="#1c304b" opacity=".62"/>'+
+ '<path d="M0 156Q57 139 133 155T289 156T417 151T560 159V196H0Z" fill="#1c2c42"/>'+
+ '<path d="M0 171Q96 181 178 168T346 173T560 163V196H0Z" fill="#151e2d"/>'+
+ '<path d="'+path+'" fill="none" stroke="url(#edge)" stroke-width="2" stroke-dasharray="4 5"/>';
+ if(!history)svg+='<circle cx="'+p[0]+'" cy="'+p[1]+'" r="39" fill="url(#halo)"/><circle cx="'+p[0]+'" cy="'+p[1]+'" r="7" fill="#ffe2aa"/>';
+ times.forEach(function(t,i){var a=pos(t),f=i===next?'#ffe6ad':'#b7d7ff';
+ var lx=a[0],ly=a[1]-17;
+ if(pref.faith==='islam'){
+    if(i===2)lx-=17;
+    if(i===3)ly-=27;
+    if(i===4)lx+=17;
+ }else if(i>0&&t-times[i-1]<235)ly=a[1]+28;
+ lx=Math.max(43,Math.min(516,lx));
+ if(pref.faith==='islam'&&i===3)svg+='<path d="M'+lx+' '+(ly+6)+'V'+(a[1]-10)+'" stroke="'+f+'" opacity=".55"/>';
+ svg+='<path d="M'+a.join(' ')+'V163" stroke="'+f+'" opacity=".28" stroke-dasharray="3 4"/><circle cx="'+a[0]+'" cy="'+a[1]+'" r="'+(i===next?7:5)+'" fill="#162336" stroke="'+f+'" stroke-width="3"/>'+
+ '<text x="'+lx+'" y="'+ly+'" text-anchor="middle" font-size="15" font-weight="600" fill="'+f+'">'+faithRows[pref.faith][i].split(' ')[0]+'</text>'
+ });
+ return svg+'<g fill="#b8c7db" font-size="14" text-anchor="middle"><text x="25" y="187">00</text><text x="151" y="187">06</text><text x="280" y="187">12</text><text x="409" y="187">18</text><text x="534" y="187">24</text></g></svg>'
+}
+function renderFaith(force){
+ var key=pref.faith,names=faithRows[key];if(!names)return;
+ var isC=key==='christianity',isJ=key==='judaism',past=faithOffset!==0;
+ var day=gulfDate(faithOffset),dt=parseDay(day),now=faithNow(),minute=now.getUTCHours()*60+now.getUTCMinutes();
+ var load=faithRead(day,force),a=(load&&load.data)||{},times=a.times||[];
+ if(isC)times=[0,1,2].map(function(i){var v=pref['prayer'+i].split(':');return (+v[0])*60+Number(v[1])});
+ var next=past?-1:times.findIndex(function(t){return t>minute}),tomorrow=!past&&times.length&&next<0;
+ var after=!past&&a.sunset!=null&&minute>=a.sunset;
+ var following=(!isC&&(tomorrow||after))?faithRead(gulfDate(1),force):null;
+ var other=following&&following.data,at=tomorrow?(isC?times[0]:other&&other.times[0]):times[next];
+ var wrap=add(content,'div',undefined,'faith-view'),top=add(wrap,'div',undefined,'faith-heading');
+ var dateBox=add(top,'div'),cal=after?(other?other.calendar:null):a.calendar;
+ add(dateBox,'h2',isC?'Daily prayer':cal||faithLabels[key]);
+ add(dateBox,'div',dt.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric'})+(after&&other?' · after sunset':''),'faith-muted');
+ var meta=isC?'Personal times':isJ?(pref.shema||'Gra')+' · '+({'tzeit85deg':'8.5°','tzeit42min':'+42 min','tzeit72min':'+72 min'})[pref.nightfall]:(pref.asr==='hanafi'?'Hanafi':'Standard')+' · '+({'3':'MWL','4':'Umm al-Qura','1':'Karachi','8':'Gulf'})[pref.method];
+ var loc=add(top,'div',undefined,'faith-right');add(loc,'b',isC?'Oman · GST':pref.faithCity+' · GST');add(loc,'div',meta,'faith-muted');
+ var board=add(wrap,'div',undefined,'faith-board'),main=add(board,'section',undefined,'faith-hero'),details=add(main,'div',undefined,'faith-now');
+ var left=add(details,'div'),eta=add(details,'div',undefined,'faith-right');
+ var diff=at==null?null:at-minute+(tomorrow?1440:0);
+ add(left,'small',past?'DAILY RECORD':tomorrow?'TOMORROW':'NEXT PRAYER');
+ add(left,'strong',past?shortDate(day):tomorrow?names[0]:names[next]||'—');
+ if(past){button(eta,'Today','btn small',function(){faithOffset=0;renderQuiet()})}
+ else{add(eta,'small',diff==null?(tomorrow?(following?'TIMES UNAVAILABLE':'LOADING…'):'OMAN TIME'):('IN '+(diff>=60?Math.floor(diff/60)+' H ':'')+diff%60+' MIN'));add(eta,'strong',faithTime(at))}
+ if(times.length)add(main,'div',undefined,'faith-sky').innerHTML=faithArt(times,minute,next,past);
+ else add(main,'div',load?'Times unavailable. Check your connection.':'Getting local times…','faith-empty');
+ var desc=add(main,'div',undefined,'faith-desc');
+ if(isC){
+   add(desc,'b',a.reference?a.reference+' · '+pref.bible.toUpperCase():'Daily reading');
+   add(desc,'div',a.verse||(load?'Reading unavailable. Your personal prayer times still work.':'Loading the reading…'))
+ }else if(times.length){
+   var info=add(desc,'div',undefined,'faith-extra');
+   add(info,'span',isJ?'Latest Shema':'Sunrise');add(info,'b',faithTime(isJ?a.shema:a.rise));
+   add(info,'span','Sunset');add(info,'b',faithTime(a.sunset));
+   var event=after?(other&&other.event):a.event;if(event)add(desc,'div',event,'faith-event')
+ }
+ var list=add(board,'section',undefined,'faith-list'),head=add(list,'div',undefined,'faith-list-head'),count=prayerCount(day);
+ add(head,'strong',past?'Prayers':'Today’s prayers');add(head,'b',count+' / '+names.length);
+ var bar=add(list,'div',undefined,'faith-bar');add(bar,'div').style.width=100*count/names.length+'%';
+ var checked=prayerLog[prayerKey(day)]||{};
+ names.forEach(function(name,i){
+   var marked=!!checked[name];
+   var row=button(list,undefined,'prayer-row'+(i===next?' next':'')+(marked?' recorded':''),function(){
+     if(checked[name])delete checked[name];else checked[name]=true;
+     prayerLog[prayerKey(day)]=checked;
+     try{localStorage.setItem('fire_prayers_v1',JSON.stringify(prayerLog))}catch(e){alert('Check-in saved in memory only. Browser storage is unavailable.')}
+     renderQuiet()
+   });
+   row.setAttribute('aria-pressed',String(marked));var ico=add(row,'span',undefined,'prayer-icon');
+   ico.innerHTML=marked?symbol('Tracker'):symbol(i===0?'Rise':i===names.length-1?'Night':'Sun');
+   var text=add(row,'span',name);if(isJ)add(text,'small',['Sunrise','Earliest','Nightfall'][i]);
+   add(row,'b',faithTime(times[i]))
+ });
+ var week=add(wrap,'div',undefined,'faith-week');
+ for(var n=-6;n<=0;n++)(function(offset){
+    var k=gulfDate(offset),value=prayerCount(k),d=parseDay(k);
+    var b=button(week,undefined,offset===faithOffset?'selected':'',function(){faithOffset=offset;renderQuiet()});
+    b.setAttribute('aria-pressed',String(offset===faithOffset));b.setAttribute('aria-label',shortDate(k)+' · '+value+' of '+names.length+' prayers');
+    add(b,'span',offset===0?'Today':d.toLocaleDateString('en-GB',{weekday:'short'})+' '+d.getDate());
+    var dots=add(b,'span',undefined,'faith-dots');names.forEach(function(name){add(dots,'i',undefined,(prayerLog[prayerKey(k)]||{})[name]?'marked':'')})
+ })(n);
+ var bottom=add(wrap,'div',undefined,'faith-foot');
+ var source=isC?'Bible API · '+(a.testament==='old'?'Old Testament':a.testament==='new'?'New Testament':'Reading plan'):isJ?'Hebcal.com · Zmanim & Hebrew date':'AlAdhan · Local mosque times and dates may vary';
+ if(following&&!following.ok)source='Tomorrow’s times and date are unavailable';
+ add(bottom,'span',source+(load&&load.stale?' · Offline copy':load&&load.cached?' · Cached':''));
+ if(load&&!load.ok||following&&!following.ok||load&&load.stale)button(bottom,'Retry','btn small',function(){clear(content);renderFaith(true)});
+ else add(bottom,'span','Tap a prayer to mark or undo')
+}
+
+function completionID(type,item,day){
+ var text=JSON.stringify([type,item.id||item.name||item.title,type==='schedule'?item.start:'',type==='trello'&&!item.id?item.list:'']);
+ var a=5381,b=0;
+ for(var i=0;i<text.length;i++){a=(a*33)^text.charCodeAt(i);b=(b*31+text.charCodeAt(i))|0}
+ return day+'|'+type+'|'+a+'|'+b
+}
+function isComplete(type,item,day){
+ var id=completionID(type,item,day);
+ if(taskPending[id]!==undefined)return taskPending[id];
+ return type==='ms'&&data.todo&&data.todo.sync_done?!!item.done:!!doneLog[id]
+}
+function tapRow(parent,cls,type,item,day){
+ var id=completionID(type,item,day),row=button(parent,undefined,cls+' tap-row',function(){
+   if(taskPending[id]!==undefined)return;
+   var value=!isComplete(type,item,day);
+   if(type==='ms'&&data.todo&&data.todo.sync_done){
+     taskPending[id]=value;paint();
+     todoPost({action:'complete',id:item.id,date:day,done:value},function(r){
+        delete taskPending[id];
+        if(r.ok)data.todo=r.todo;
+        else alert(r.error||'Could not save completion. Check Microsoft To Do.');
+        if(tab==='Home'||tab==='Calendar')renderQuiet()
+     });
+   }else{
+     if(value)doneLog[id]=true;else delete doneLog[id];
+     var cutoff=dateKey(shift(new Date(),-120));
+     Object.keys(doneLog).forEach(function(k){if(k.slice(0,10)<cutoff)delete doneLog[k]});
+     try{localStorage.setItem('fire_done_v1',JSON.stringify(doneLog))}catch(e){alert('Saved in memory only. Browser storage is unavailable.')}
+     paint()
+   }
+ });
+ function paint(){
+   var on=isComplete(type,item,day);
+   row.setAttribute('aria-pressed',String(on));row.title=on?'Tap to undo':'Tap to complete';
+   row.classList.toggle('saving',taskPending[id]!==undefined);row.disabled=taskPending[id]!==undefined
+ }
+ paint();return row
+}
+function completionSettings(box){
+ var r=add(box,'div',undefined,'option');add(r,'strong','Microsoft To Do check-offs');
+ var message=add(box,'p','Schedule and Trello marks stay on this tablet. Sync also completes or reopens tasks in Microsoft To Do.','note');
+ var picker=add(r,'div');
+ function draw(value){
+    clear(picker);
+    segments(picker,[['local','Local'],['sync','Sync']],value?'sync':'local',function(v){
+      var after=v==='sync';if(after===value)return;
+      picker.querySelectorAll('button').forEach(function(b){b.disabled=true});
+      todoPost({token:settingsToken,action:'sync_done',enabled:after},function(res){
+        if(!res.ok){message.textContent=res.error||'Could not save.';draw(value);return}
+        data.todo=res.todo;draw(after);
+        message.textContent=after?'Microsoft To Do will update when you tap a task. Schedule and Trello stay local.':'Tap to complete on this tablet only.'
+      })
+    },'Microsoft check-offs')
+ }
+ draw(data.todo&&data.todo.sync_done)
+}
+
+faithTabs();
 function enterWeather(){
  layer=pref.layer;radius=pref.radius;hour=Number(pref.forecast);city='Muscat';showReadings=pref.values==='show'
 }
 function applyPrefs(){
+ document.body.classList.toggle('bar-icons',pref.barStyle==='icons');
  document.body.classList.toggle('no-date',pref.dateStyle==='off');
  document.body.classList.toggle('icons-only',pref.navStyle==='icons');
  document.body.classList.toggle('compact-agenda',pref.agenda==='compact');
@@ -2949,7 +3387,7 @@ function renderTasks(panel){
    if(t.state==='loading')add(panel,'div','Checking To Do…','note');
    if(t.message)add(panel,'div',(t.state==='stale'?'Cached · ':'')+t.message,'note');
    (t.tasks||[]).forEach(function(v){
-     if(v.date===today)items.push({name:v.title,list:'To Do · '+t.name})
+     if(v.date===today)items.push({name:v.title,id:v.id,done:v.done,ms:true,list:'To Do · '+t.name})
    })
  }
  var d=data.trello||{state:'loading'};
@@ -2957,12 +3395,12 @@ function renderTasks(panel){
  if(enabled&&['stale','error'].indexOf(d.state)>=0)add(panel,'div',d.state==='error'?'Trello unavailable.':'Cached Trello tasks.','note');
  var cards=[];
  (d.lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){
-   if(c.due&&!c.done){var due=new Date(c.due);if(!isNaN(due.getTime())&&dateKey(due)===today)cards.push({name:c.name,list:l.name,due:due})}
+   if(c.due&&!c.done){var due=new Date(c.due);if(!isNaN(due.getTime())&&dateKey(due)===today)cards.push({name:c.name,id:c.id,list:l.name,due:due})}
  })});
  cards.sort(function(a,b){return a.due-b.due});
  items=items.concat(cards);
  if(!items.length&&(!enabled||t.state==='ok'))add(panel,'p',enabled?'No open tasks due today.':'No open cards due today.','empty');
- items.forEach(function(c){var row=add(panel,'div',undefined,'list-item task-row');add(row,'div',c.name,'task-title');add(row,'div',(c.due?localTime(c.due)+' · ':'')+c.list,'muted')})
+ items.forEach(function(c){var row=tapRow(panel,'list-item task-row',c.ms?'ms':'trello',c,today);add(row,'div',c.name,'task-title');add(row,'div',(c.due?localTime(c.due)+' · ':'')+c.list,'muted')})
 }
 function monthRequest(force){var key=monthKey(calendarMonth),old=monthViews[key],generation=monthGeneration;if(monthPending[key]||(!force&&old&&Date.now()-old.at<300000))return;monthPending[key]=true;var x=new XMLHttpRequest();x.open('GET','/api/month?month='+key);x.timeout=25000;function finish(result){if(generation!==monthGeneration)return;delete monthPending[key];monthViews[key]={data:result,at:Date.now()};var keys=Object.keys(monthViews);if(keys.length>12)delete monthViews[keys[0]];if(tab==='Calendar'&&monthKey(calendarMonth)===key)renderQuiet()};x.onload=function(){try{finish(JSON.parse(x.responseText))}catch(e){finish({state:'error'})}};x.onerror=x.ontimeout=function(){finish({state:'error'})};x.send()}
 function dayEvents(items,key){var d=parseDay(key),end=new Date(d.getFullYear(),d.getMonth(),d.getDate()+1),next=dateKey(end);return items.filter(function(e){if(e.all_day)return (e.start||e.day)<next&&(e.end?e.end>key:e.day===key);if(!e.start)return e.day===key;var a=new Date(e.start),b=new Date(e.end||e.start);return a<end&&(b>d||a>=d)})}
@@ -3004,11 +3442,11 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
  var view=monthViews[key],d=view?view.data:{state:'loading'},items=(d.agenda||[]).slice(),weeks=weekCount(calendarMonth);
  ((data.trello||{}).lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){
    if(c.due&&!c.done&&!isNaN(Date.parse(c.due))){
-     items.push({name:c.name,day:dateKey(new Date(c.due)),start:c.due,task:true})
+     items.push({name:c.name,id:c.id,list:l.name,day:dateKey(new Date(c.due)),start:c.due,task:true})
    }
  })});
  ((data.todo||{}).tasks||[]).forEach(function(t){
-   items.push({name:t.title,day:t.date,start:t.date,all_day:true,microsoft:true})
+   items.push({name:t.title,id:t.id,done:t.done,day:t.date,start:t.date,all_day:true,microsoft:true})
  });
  items.sort(function(a,b){return (b.all_day?1:0)-(a.all_day?1:0)||Date.parse(a.start)-Date.parse(b.start)});
  var mg=add(monthCard,'div',undefined,'month-grid');mg.style.setProperty('--weeks',weeks);
@@ -3051,7 +3489,7 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
      var time=e.all_day?'All day':(e.day<k?'00:00':localTime(start));
      var label=add(row,'div',time,'agenda-time');
      if(e.microsoft)label.textContent='To Do';else if(e.task)add(label,'small','Trello');else if(!e.all_day&&end)add(label,'small',dateKey(end)>k?'24:00':localTime(end));
-     add(row,'div',e.name,'agenda-name')
+     add(row,'div',e.name,'agenda-name');row.classList.toggle('is-finished',isComplete(e.microsoft?'ms':e.task?'trello':'schedule',e,k))
    })
  });
  if(!count&&available)add(scroll,'p',selectedDay?'No events on this day.':'No events this month.','empty');
@@ -3207,14 +3645,14 @@ function renderCSV(box){
  add(box,'p','UTF-8 CSV · Use the header date,status. Enter dates as YYYY-MM-DD and mark each day blue (avoided) or red (did it). Other dates stay untouched.','note');
  scan()
 }
-function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div',undefined,'ring-graphic');svg.innerHTML='<svg class="progress-svg" viewBox="6 6 108 108"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="21" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';var words=add(unit,'div',undefined,'ring-words');add(words,'div',i?'Month':'Day','ring-name');var leftText=add(words,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=add(right,'div',undefined,'list-item');var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,null,'home-weather');renderWeather(w);updateProgress();}
+function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div',undefined,'ring-graphic');svg.innerHTML='<svg class="progress-svg" viewBox="6 6 108 108"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="21" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';var words=add(unit,'div',undefined,'ring-words');add(words,'div',i?'Month':'Day','ring-name');var leftText=add(words,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=tapRow(right,'list-item','schedule',e,dateKey(new Date()));var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,null,'home-weather');renderWeather(w);updateProgress();}
 function dateKey(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)}
 function localTime(d){return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)}
 function upcoming(items){var now=Date.now();return items.filter(function(e){if(e.all_day)return e.day>=dateKey(new Date());if(!e.start)return true;var finish=new Date(e.end||e.start).getTime();return isNaN(finish)||finish>=now})}
 function renderTimelineInto(panel,limit){var d=data.calendar||{state:'loading'};if(!statusMessage(panel,d))return;var now=new Date(),today=dateKey(now),startDay=new Date(now.getFullYear(),now.getMonth(),now.getDate()),endDay=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1);var entries=(d.agenda||[]).filter(function(e){if(e.all_day)return e.day===today||(e.start&&e.start<=today&&e.end&&e.end>today);if(!e.start)return e.day===today;var a=new Date(e.start),b=new Date(e.end||e.start);return a<endDay&&(b>startDay||a>=startDay)});if(!entries.length){add(panel,'p','No events today.','empty');return}var scale=add(panel,'div',undefined,'timeline-scale');['00','06','12','18','24'].forEach(function(h){add(scale,'span',h)});entries.slice(0,limit).forEach(function(e,i){var row=add(panel,'div',undefined,'timeline-row');var a=e.start&&!e.all_day?new Date(e.start):null,b=e.end&&!e.all_day?new Date(e.end):null;var valid=a&&!isNaN(a.getTime()),endValid=b&&!isNaN(b.getTime());var t=e.all_day?'All day':valid?localTime(a)+(endValid?' – '+localTime(b):''):e.when||'';add(row,'div',t,'timeline-time');var state=valid&&endValid&&a<=now&&b>now?' live':valid&&(endValid?b:a)<now?' past':'';var ev=add(row,'div',e.name,'timeline-event'+state);if(state===' live')add(ev,'span','NOW','timeline-tag');if(valid&&endValid&&b>a){var left=Math.max(0,Math.min(100,(a-startDay)/(endDay-startDay)*100));var right=Math.max(left,Math.min(100,(b-startDay)/(endDay-startDay)*100));var tr=add(ev,'div',undefined,'timeline-track');var bar=add(tr,'div',undefined,'timeline-bar');bar.style.left=left+'%';bar.style.width=(right-left)+'%'}});if(entries.length>limit)add(panel,'p','Open Timeline for all '+entries.length+' events.','note')}
-function renderTimeline(){var p=card(content,'Today’s timeline','timeline-full');var subtitle=add(p,'div',new Date().toLocaleDateString([],{weekday:'long',day:'numeric',month:'long'}),'timeline-summary');var cd=data.calendar||{state:'loading'};if(!statusMessage(p,cd))return;var entries=todayEntries(cd);if(!entries.length){add(p,'p','No events today.','empty');return;}var wrap=add(p,'div',undefined,'timeline-chart');var inner=add(wrap,'div',undefined,'timeline-chart-inner');var axis=add(inner,'div',undefined,'time-axis');var lanes=add(inner,'div',undefined,'timeline-lanes');var grid=add(lanes,'div',undefined,'time-grid');for(var i=0;i<=24;i++){var major=i%6===0;var t=add(axis,'span',('0'+i).slice(-2)+(major?':00':''),major?'major':'');t.style.left=i/24*100+'%';var line=add(grid,'i',undefined,major?'major':'');line.style.left=i/24*100+'%'}add(grid,'div',undefined,'current-line');var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1);entries.forEach(function(e,j){var a=new Date(e.start),b=new Date(e.end||e.start),start=e.all_day?0:Math.max(0,Math.min(100,(a-ds)/(de-ds)*100)),end=e.all_day?100:Math.max(start,Math.min(100,(b-ds)/(de-ds)*100));var c=eventColor(e,j);var lane=add(lanes,'div',undefined,'event-lane');var label=add(lane,'div',e.name,'lane-caption');add(label,'small',e.all_day?'All day':localTime(a)+' – '+(b>=de?'24:00':localTime(b)));var plot=add(lane,'div',undefined,'lane-plot');var block=add(plot,'button',undefined,'timed-block'+(!e.all_day&&b<now?' passed':'')+(end===start?' instant':''));block.style.left=start+'%';block.style.width=(end-start)+'%';block.style.setProperty('--event-color',c[0]);block.style.setProperty('--event-bg',c[1]);block.title=e.name+' · '+(e.all_day?'All day':localTime(a)+' – '+(b>=de?'24:00':localTime(b)));block.onclick=function(){subtitle.textContent=block.title};add(block,'span',e.name)});lanes.style.minHeight=Math.max(210,entries.length*58)+'px';updateProgress();}
+function renderTimeline(){var p=card(content,'Today’s timeline','timeline-full');var subtitle=add(p,'div',new Date().toLocaleDateString([],{weekday:'long',day:'numeric',month:'long'}),'timeline-summary');var cd=data.calendar||{state:'loading'};if(!statusMessage(p,cd))return;var entries=todayEntries(cd);if(!entries.length){add(p,'p','No events today.','empty');return;}var wrap=add(p,'div',undefined,'timeline-chart');var inner=add(wrap,'div',undefined,'timeline-chart-inner');var axis=add(inner,'div',undefined,'time-axis');var lanes=add(inner,'div',undefined,'timeline-lanes');var grid=add(lanes,'div',undefined,'time-grid');for(var i=0;i<=24;i++){var major=i%6===0;var t=add(axis,'span',('0'+i).slice(-2)+(major?':00':''),major?'major':'');t.style.left=i/24*100+'%';var line=add(grid,'i',undefined,major?'major':'');line.style.left=i/24*100+'%'}add(grid,'div',undefined,'current-line');var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1);entries.forEach(function(e,j){var a=new Date(e.start),b=new Date(e.end||e.start),start=e.all_day?0:Math.max(0,Math.min(100,(a-ds)/(de-ds)*100)),end=e.all_day?100:Math.max(start,Math.min(100,(b-ds)/(de-ds)*100));var c=eventColor(e,j);var lane=add(lanes,'div',undefined,'event-lane');lane.classList.toggle('is-finished',isComplete('schedule',e,today));var label=add(lane,'div',e.name,'lane-caption');add(label,'small',e.all_day?'All day':localTime(a)+' – '+(b>=de?'24:00':localTime(b)));var plot=add(lane,'div',undefined,'lane-plot');var block=add(plot,'button',undefined,'timed-block'+(!e.all_day&&b<now?' passed':'')+(end===start?' instant':''));block.style.left=start+'%';block.style.width=(end-start)+'%';block.style.setProperty('--event-color',c[0]);block.style.setProperty('--event-bg',c[1]);block.title=e.name+' · '+(e.all_day?'All day':localTime(a)+' – '+(b>=de?'24:00':localTime(b)));block.onclick=function(){subtitle.textContent=block.title};add(block,'span',e.name)});lanes.style.minHeight=Math.max(210,entries.length*58)+'px';updateProgress();}
 function renderAgenda(panel,limit){var d=data.calendar||{state:'loading'}; if(!statusMessage(panel,d)) return; var items=upcoming(d.agenda||d.items||[]); if(!items.length){add(panel,'p','No upcoming events.','empty'); return;} items.slice(0,limit).forEach(function(e){var row=add(panel,'div',undefined,'list-item'); add(row,'div',e.name); add(row,'div',e.when,'muted');});}
-function renderTrelloLists(parent,small){var d=data.trello||{state:'loading'}; if(!statusMessage(parent,d)) return; var lists=d.lists||[]; if(!lists.length){add(parent,'p','No open lists.','empty'); return;} var board=add(parent,'div',undefined,'trello-board'); lists.slice(0,small?2:100).forEach(function(l){var col=add(board,'section',undefined,'card trello-list'); add(col,'h3',l.name+' ('+l.cards.length+')'); (l.cards||[]).slice(0,small?4:200).forEach(function(c){var row=add(col,'div',undefined,'trello-card'+(c.done?' done':'')); add(row,'div',c.name); if(c.due){add(row,'div',(c.done?'Completed · ':'Due · ')+new Date(c.due).toLocaleString(),'muted');}}); if(!(l.cards||[]).length) add(col,'p','No cards.','empty');});}
+function renderTrelloLists(parent,small){var d=data.trello||{state:'loading'}; if(!statusMessage(parent,d)) return; var lists=d.lists||[]; if(!lists.length){add(parent,'p','No open lists.','empty'); return;} var board=add(parent,'div',undefined,'trello-board'); lists.slice(0,small?2:100).forEach(function(l){var col=add(board,'section',undefined,'card trello-list'); add(col,'h3',l.name+' ('+l.cards.length+')'); (l.cards||[]).slice(0,small?4:200).forEach(function(c){var row=add(col,'div',undefined,'trello-card'+(c.done?' done':'')); add(row,'div',c.name);if(c.due&&!isNaN(Date.parse(c.due))&&isComplete('trello',{id:c.id,name:c.name,list:l.name},dateKey(new Date(c.due))))row.classList.add('is-finished'); if(c.due){add(row,'div',(c.done?'Completed · ':'Due · ')+new Date(c.due).toLocaleString(),'muted');}}); if(!(l.cards||[]).length) add(col,'p','No cards.','empty');});}
 function renderTrello(){var grid=add(content,'div',undefined,'cards'); var board=card(grid,'Trello board','span-12'); renderTrelloLists(board,false);}
 function renderAI(){var grid=add(content,'div',undefined,'cards'); var c=card(grid,'AI assistant','span-12'); add(c,'p','AI integrations not connected.','note');}
 function field(parent,label,type,id,placeholder){var wrap=add(parent,'div'); add(wrap,'label',label,'label').htmlFor=id; var inp=document.createElement(type==='textarea'?'textarea':'input'); if(type!=='textarea') inp.type=type||'text'; inp.autocomplete='off'; inp.spellcheck=false; if(/pin/i.test(id))inp.inputMode='numeric'; inp.id=id; if(placeholder) inp.placeholder=placeholder; wrap.appendChild(inp); return inp;}
@@ -3617,7 +4055,7 @@ function renderSettings(){
  var lock=button(head,'Lock settings','btn small',function(){lockSettings(true)});
  var grid=add(wrap,'div',undefined,'controls-grid');
  var menu=add(grid,'div',undefined,'setting-menu'),box=card(grid,null,'setting-pane');
- var panels=['Display','Weather','Connections','PIN','Updates','Tracker'];
+ var panels=['Display','Weather','Connections','PIN','Updates','Tracker','Faith'];
  panels.forEach(function(t,i){
    var b=button(menu,undefined,section===t?'current':'',function(){
      if(section===t)return;
@@ -3641,6 +4079,7 @@ function renderSettings(){
  option(disp,'Date','dateStyle',[['long','Full'],['short','Short'],['off','Hide']]);
  option(disp,'Clock format','clock',[['auto','Device'],['12','12 h'],['24','24 h']]);
 
+ option(disp,'Refresh & sleep','barStyle',[['both','Icons + text'],['icons','Icons only']]);
  option(disp,'Battery indicator','battery',toggle);
  option(disp,'Refresh animation','motion',[['on','On'],['off','Off']]);
  motionSettings(disp);
@@ -3667,19 +4106,21 @@ function renderSettings(){
  sub(pinCard,'Change PIN');
  var updatesPane=pane('Updates','Fire Dashboard v14 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
+ faithSettings(pane('Faith','Choose the tradition and daily practices you want to see.'));
+ completionSettings(integrations);
  var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
   todoSetup(integrations);
  var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
   field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
 }
- function render(){handlePin=null;document.body.classList.toggle('pin-active',tab==='Settings'&&!settingsUnlocked);if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
+ function render(){handlePin=null;document.body.classList.toggle('pin-active',tab==='Settings'&&!settingsUnlocked);if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Faith')renderFaith(false); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
  function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
- var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); var pc=document.querySelector('.pin-clock');if(pc)pc.textContent=headerTime(d);document.getElementById('date').textContent=d.toLocaleDateString([],pref.dateStyle==='short'?{weekday:'short',day:'numeric',month:'short'}:{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
+ var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Faith'||tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); var pc=document.querySelector('.pin-clock');if(pc)pc.textContent=headerTime(d);document.getElementById('date').textContent=d.toLocaleDateString([],pref.dateStyle==='short'?{weekday:'short',day:'numeric',month:'short'}:{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
  var previous='',manualBusy=false;
  window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
  document.addEventListener('visibilitychange',function(){if(!document.hidden)sync(false)});
  function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===423){location.replace('/');return} if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
- var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
+ var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;if(tab==='Faith'){clear(content);renderFaith(true)}manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
 })();</script></body></html>'''
 
 
@@ -3782,7 +4223,7 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(.1)
             with lock:
                 state = {n: results.get(n, dict(cache[n], state='stale') if n in cache else {'state': 'loading'}) for n in sources}
-                state['todo']=ms_view
+                state['todo']=dict(ms_view,sync_done=bool(config.get('sync_done')))
                 meta = {'pin_set': pin_configured(config), 'habits': json.loads(json.dumps(habits)), 'refresh_pending': bool(busy)}
             self._send_json({'data': state, 'meta': meta})
         else:
@@ -3808,6 +4249,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({'ok':False,'error':'Invalid request'},400); return
         if sleeping.is_set() and self.path!='/api/bedtime':
             self._send_json({'sleeping':True},423)
+            return
+        if self.path=='/api/faith':
+            try:self._send_json(faith_data(payload))
+            except (TypeError,ValueError):self._send_json({'ok':False},400)
             return
         if self.path=='/api/github':
             try:
