@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v14. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v14.1. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -37,7 +37,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = 14
+DASHBOARD_VERSION = '14.1'
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = Path('/sdcard/Download')
 ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
@@ -307,6 +307,7 @@ def set_pin(cfg, pin):
     h = hashlib.pbkdf2_hmac('sha256', pin.encode(), bytes.fromhex(salt), 200000).hex()
     cfg['pin_salt'] = salt
     cfg['pin_hash'] = h
+    cfg['pin_length']=len(pin)
 
 
 def verify_pin(cfg, pin):
@@ -348,20 +349,101 @@ if not cache.get('weather',{}).get('hours'):
     cache.pop('weather',None)  # A v6 cache has no forecast times.
 lock = threading.Lock()
 feed_lock = threading.Lock()
-feed_snapshot = {'url': None, 'at': 0, 'body': None}
+
 month_cache = read_json(MONTH_CACHE)
 habits = read_json(HABITS)
 if not habits.get('start'):
     habits = {'start': dt.date.today().replace(day=1).isoformat(), 'marks': {}, 'hijri': False}
     save_json(HABITS, habits)
 
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs
+import secrets
+
+feed_store = {}
+feed_mutexes = {}
 def get_calendar_feed(url):
+    key=hashlib.sha256(url.encode()).hexdigest()
     with feed_lock:
-        if feed_snapshot['url'] == url and time.monotonic() - feed_snapshot['at'] < 300:
-            return feed_snapshot['body']
-        body = fetch(url)
-        feed_snapshot.update(url=url, at=time.monotonic(), body=body)
-        return body
+        mutex=feed_mutexes.setdefault(key,threading.Lock())
+    with mutex:
+        with feed_lock:
+            old=feed_store.get(key)
+        if old and time.monotonic()-old[0]<300:return old[1]
+        raw=fetch(url)
+        with feed_lock:
+            feed_store[key]=(time.monotonic(),raw)
+            while len(feed_store)>10:feed_store.pop(next(iter(feed_store)))
+        return raw
+
+
+def calendars():
+    out=list(config.get('other_calendars',[]))
+    if config.get('calendar'):
+        out.insert(0,dict(id='main',name=config.get('calendar_name','My calendar'),url=config['calendar']))
+    return out
+
+
+def calendar_control(p):
+    rows=calendars()
+    action=p.get('action')
+    if action!='list':
+        if action=='add':
+            address=str(p.get('address','')).strip()
+            u=urlsplit(address)
+            if u.scheme!='https' or u.netloc!='calendar.google.com' or not u.path.endswith('.ics') or len(address)>3000:
+                raise ValueError('Enter a Google Calendar iCal address ending in .ics.')
+            if any(x['url']==address for x in rows):raise ValueError('That calendar is already connected.')
+            if len(rows)>=10:raise ValueError('You can connect up to ten calendars.')
+            name=str(p.get('name','')).strip()[:40] or 'Calendar '+str(len(rows)+1)
+            if '://' in name:raise ValueError('Use a short name for this calendar.')
+            rows.append(dict(name=name,url=address,id=secrets.token_hex(8)))
+        elif action=='remove':
+            rows=[x for x in rows if x['id']!=p.get('id')]
+        else:raise ValueError('Unknown action.')
+        new=dict(config,calendar=rows[0]['url'] if rows else '',calendar_name=rows[0]['name'] if rows else '',
+                 other_calendars=rows[1:])
+        save_json(CONFIG,new)
+        config.update(new)
+        month_cache.clear()
+        cache.pop('calendar',None)
+        results.pop('calendar',None)
+        save_json(MONTH_CACHE,month_cache)
+        save_json(CACHE,cache)
+        last['calendar']=-1e12
+        with feed_lock:
+            feed_store.clear()
+            feed_mutexes.clear()
+    return dict(ok=True,calendars=[dict(id=x['id'],name=x['name']) for x in calendars()])
+
+
+def calendar_data(month=None, rows=None):
+    rows=calendars() if rows is None else rows
+    if not rows:return dict(state='unconfigured')
+    def single(row):
+        try:return read_calendar(month,row['url'])
+        except Exception:return dict(state='error')
+    with ThreadPoolExecutor(max_workers=min(4,len(rows))) as pool:
+        feeds=list(pool.map(single,rows))
+    merged={};partial=[];result=None
+    for row,feed in zip(rows,feeds):
+        if feed['state']=='dependency':return feed
+        if feed['state']!='ok':
+            partial.append(row['name'])
+            continue
+        if result is None:result=feed
+        for event in feed['agenda']:
+            event['source']=row['name']
+            merged.setdefault((event['id'],event['start']),event)
+    if result is None:raise OSError('Calendars unavailable')
+    result['agenda']=sorted(merged.values(),key=lambda e:e['sort'])
+    result['partial']=partial
+    for cell in result['month']['cells']:
+        if cell.get('iso'):
+            events=[e['name'] for e in result['agenda'] if e['day']==cell['iso']]
+            cell.update(has_events=bool(events),events=events[:3])
+    return result
+
 
 # Tracker data remains local. Preview is read-only and bound to both the file
 # contents and existing marks, so a later import cannot silently change scope.
@@ -496,7 +578,7 @@ def csv_action(payload):
 def fetch(url):
     if sleeping.is_set():
         raise OSError('Bedtime mode')
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/14.0'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/14.1'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -515,7 +597,7 @@ def normalize_date(value, tzinfo):
     return value
 
 
-def calendar_data(month=None, url=None):
+def read_calendar(month=None, url=None):
     url = config.get('calendar', '') if url is None else url
     if not url:
         return {'state': 'unconfigured'}
@@ -539,6 +621,7 @@ def calendar_data(month=None, url=None):
     agenda_events = recurring_ical_events.of(cal).between(range_start, range_end)
     agenda = []
     for e in agenda_events:
+        if str(e.get('STATUS','')).upper()=='CANCELLED':continue
         start = e.decoded('DTSTART')
         if isinstance(start, dt.datetime):
             if start.tzinfo:
@@ -700,33 +783,78 @@ READINGS = {
 }
 
 
+def search_places(p):
+    text=p.get('query')
+    if not isinstance(text,str) or not 2<=len(text.strip())<=80:raise ValueError()
+    url='https://geocoding-api.open-meteo.com/v1/search?'+urlencode(dict(name=text.strip(),count=8,language='en',format='json'))
+    places=[]
+    for x in json.loads(fetch(url)).get('results',[]):
+        if not x.get('timezone'):continue
+        name=x['name']
+        area=', '.join(dict.fromkeys(v for v in (x.get('admin1'),x.get('country')) if v and v!=name))
+        places.append(dict(name=name,area=area,lat=round(x['latitude'],4),lon=round(x['longitude'],4),zone=x['timezone']))
+    return dict(ok=True,places=places)
+
+
+def location_key(p):
+    loc=p.get('place')
+    if not loc:
+        lat,lon=FAITH_CITIES[p['city']]
+        return lat,lon,'Asia/Muscat'
+    if not isinstance(loc,dict):raise ValueError()
+    lat,lon,zone=loc.get('lat'),loc.get('lon'),loc.get('zone')
+    if not isinstance(zone,str) or not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_+/\-]{0,69}',zone):raise ValueError()
+    if type(lat) not in (float,int) or type(lon) not in (float,int) or not (-90<=lat<=90 and -180<=lon<=180):raise ValueError()
+    return round(lat,4),round(lon,4),zone
+
+
+def jewish_year(p):
+    year=p.get('year')
+    if type(year)!=int or not 1900<=year<=2100:raise ValueError()
+    israel='on' if p.get('israel') is True else 'off'
+    path=ROOT/f'hebcal-{year}-{israel}.json'
+    old=read_json(path)
+    if old and time.time()-old.get('at',0)<2592000:return old
+    try:
+        url='https://www.hebcal.com/hebcal?'+urlencode(dict(v=1,cfg='json',maj='on',min='on',mf='on',year=year,month='x',i=israel))
+        events={}
+        for item in json.loads(fetch(url))['items']:
+            if item.get('category')=='holiday':
+                events.setdefault(item['date'][:10],[]).append(item['title'][:90])
+        data=dict(ok=True,events=events,at=time.time())
+        with faith_lock:save_json(path,data)
+        return data
+    except Exception:
+        return old or dict(ok=False)
+
+
 def faith_clock(value):
     if 'T' in value:
-        t=dt.datetime.fromisoformat(value).astimezone(GST)
+        t=dt.datetime.fromisoformat(value)
         return t.hour*60+t.minute
     t=dt.datetime.strptime(value.split()[0],'%H:%M')
     return t.hour*60+t.minute
 
 
-def faith_fetch(kind, day, city, variant, method):
+def faith_fetch(kind, day, place, variant, method):
     iso=day.isoformat()
-    lat,lon=FAITH_CITIES[city]
+    lat,lon,zone=place
     if kind=='islam':
         stamp=day.strftime('%d-%m-%Y')
         url='https://api.aladhan.com/v1/timings/'+stamp+'?'+urlencode(
-            dict(latitude=lat,longitude=lon,method=method,school=int(variant=='hanafi')))
+            dict(latitude=lat,longitude=lon,method=method,school=int(variant=='hanafi'),timezonestring=zone))
         response=json.loads(fetch(url))['data']
-        if response['date']['gregorian']['date']!=stamp or response['meta']['timezone']!='Asia/Muscat':
+        if response['date']['gregorian']['date']!=stamp:
             raise ValueError()
         timings=response['timings']
         h=response['date']['hijri']
         return dict(times=[faith_clock(timings[k]) for k in ('Fajr','Dhuhr','Asr','Maghrib','Isha')],
                     rise=faith_clock(timings['Sunrise']),sunset=faith_clock(timings['Sunset']),
-                    calendar=f"{int(h['day'])} {h['month']['en']} {int(h['year'])} AH",
+                    hijri=f"{int(h['month']['number'])}-{int(h['day'])}",calendar=f"{int(h['day'])} {h['month']['en']} {int(h['year'])} AH",
                     event=' · '.join(h.get('holidays',[])[:2])[:90])
     if kind=='judaism':
         base='https://www.hebcal.com/'
-        z=json.loads(fetch(base+'zmanim?'+urlencode(dict(cfg='json',latitude=lat,longitude=lon,tzid='Asia/Muscat',date=iso))))
+        z=json.loads(fetch(base+'zmanim?'+urlencode(dict(cfg='json',latitude=lat,longitude=lon,tzid=zone,date=iso))))
         if z['date']!=iso:raise ValueError()
         h=json.loads(fetch(base+'converter?cfg=json&date='+iso+'&g2h=1'))
         t=z['times']
@@ -745,15 +873,16 @@ def faith_fetch(kind, day, city, variant, method):
 
 def faith_data(p):
     kind=p.get('kind');city=p.get('city');variant=p.get('variant');method=p.get('method')
-    allowed={'islam':(('standard','hanafi'),('3','4','1','8')),
+    allowed={'islam':(('standard','hanafi','shafii','maliki','hanbali'),('3','4','1','8')),
              'judaism':(('', 'MGA'),('tzeit85deg','tzeit42min','tzeit72min')),
              'christianity':(('old','new','both'),('web','kjv'))}
     if not all(isinstance(x,str) for x in [kind,city,variant,method,p.get('date')]):raise ValueError()
     day=dt.date.fromisoformat(p['date'])
-    if (kind not in allowed or city not in FAITH_CITIES or variant not in allowed[kind][0]
-            or method not in allowed[kind][1] or not -6<=(day-dt.datetime.now(GST).date()).days<=1):
+    if (kind not in allowed or (not p.get('place') and city not in FAITH_CITIES) or variant not in allowed[kind][0]
+            or method not in allowed[kind][1] or not -8<=(day-dt.datetime.now(dt.timezone.utc).date()).days<=8):
         raise ValueError()
-    key='|'.join((kind,day.isoformat(),city if kind!='christianity' else '',variant,method))
+    place=location_key(p)
+    key='|'.join((kind,day.isoformat(),str(place) if kind!='christianity' else '',variant,method))
     with faith_lock:
         old=faith_cache.get(key)
         age=time.time()-old['at'] if old else float('inf')
@@ -767,7 +896,7 @@ def faith_data(p):
             if key in faith_cache:return dict(ok=True,cached=True,**faith_cache[key])
         return dict(ok=False)
     try:
-        data=faith_fetch(kind,day,city,variant,method)
+        data=faith_fetch(kind,day,place,variant,method)
         if sleeping.is_set():return dict(ok=False)
         fresh=dict(at=time.time(),data=data)
         with faith_lock:
@@ -1200,16 +1329,128 @@ def ms_request(payload):
 
 
 
+# Optional read-only Google Tasks connection, separate from private iCal feeds.
+import base64
+GFILE=ROOT/'google_tasks.json'
+GCALLBACK='http://127.0.0.1:8080/google/callback'
+GSCOPE='https://www.googleapis.com/auth/tasks.readonly'
+google_lock=threading.Lock()
+google_flow={}
+google_account=read_json(GFILE)
+google_last=-1e10
+google_view={'state':'loading' if google_account.get('refresh') else 'unconfigured'}
+
+
+def google_http(path=None,token=None,**fields):
+    if sleeping.is_set():raise OSError()
+    if path is None:
+        request=Request('https://oauth2.googleapis.com/token',data=urlencode(fields).encode())
+    else:
+        request=Request('https://tasks.googleapis.com/tasks/v1/'+path+'?'+urlencode(fields),
+                        headers={'Authorization':'Bearer '+token})
+    with build_opener(MSNoRedirect).open(request,timeout=8) as response:
+        return json.loads(response.read(2000000))
+
+
+def google_settings(p):
+    global google_last,google_view
+    with google_lock:
+        action=p.get('action')
+        if action=='disconnect':
+            GFILE.unlink(missing_ok=True)
+            google_account.clear();google_flow.clear()
+            google_view={'state':'unconfigured'}
+        elif action=='start':
+            client=str(p.get('client','')).strip()
+            secret=str(p.get('secret','')).strip()
+            if not re.fullmatch(r'[a-zA-Z0-9_-]{5,160}\.apps\.googleusercontent\.com',client) or not 6<=len(secret)<=300:
+                raise ValueError('Enter your web client ID and secret.')
+            google_flow.clear()
+            google_flow.update(client_id=client,client_secret=secret,state=secrets.token_urlsafe(28),
+                               verifier=secrets.token_urlsafe(48),until=time.monotonic()+300,
+                               ticket=secrets.token_hex(6),session=p['token'])
+            return dict(ok=True,url='http://127.0.0.1:8080/google/start?key='+google_flow['ticket'])
+        return dict(ok=True,connected=bool(google_account.get('refresh')))
+
+
+def google_login(url):
+    global google_last,google_view
+    query=parse_qs(urlsplit(url).query)
+    with google_lock:
+        f=google_flow
+        if time.monotonic()>f.get('until',0) or not valid_session(f.get('session','')):
+            raise ValueError()
+        if url.startswith('/google/start?'):
+            if not f.get('ticket') or not hmac.compare_digest(query.get('key',[''])[0],f['ticket']):raise ValueError()
+            f.pop('ticket')
+            challenge=base64.urlsafe_b64encode(hashlib.sha256(f['verifier'].encode()).digest()).decode().rstrip('=')
+            return 'https://accounts.google.com/o/oauth2/v2/auth?'+urlencode(dict(
+                client_id=f['client_id'],scope=GSCOPE,redirect_uri=GCALLBACK,response_type='code',
+                access_type='offline',prompt='consent',state=f['state'],code_challenge_method='S256',code_challenge=challenge))
+        if 'ticket' in f or not secrets.compare_digest(f['state'],query.get('state',[''])[0]):raise ValueError()
+        flow=f.copy();f.clear()
+    creds=dict(client_id=flow['client_id'],client_secret=flow['client_secret'])
+    result=google_http(**creds,code=query['code'][0],code_verifier=flow['verifier'],
+                       grant_type='authorization_code',redirect_uri=GCALLBACK)
+    if not result.get('refresh_token') or GSCOPE not in result.get('scope',GSCOPE).split():raise ValueError()
+    with google_lock:
+        if not valid_session(flow['session']) or sleeping.is_set() or google_flow:raise ValueError()
+        creds.update(refresh=result['refresh_token'])
+        save_json(GFILE,creds)
+        google_account.clear();google_account.update(creds)
+        google_last=-1e10;google_view={'state':'loading'}
+
+
+google_busy=threading.Lock()
+def google_sync(force=False):
+    global google_last,google_view
+    if not google_busy.acquire(False):return
+    try:
+        with google_lock:
+            if not google_account or sleeping.is_set() or (not force and time.monotonic()-google_last<300):return
+            account=dict(google_account);google_last=time.monotonic()
+        try:
+            access=google_http(client_id=account['client_id'],client_secret=account['client_secret'],
+                               grant_type='refresh_token',refresh_token=account['refresh'])['access_token']
+            def pages(path,**args):
+                for _ in range(30):
+                    if sleeping.is_set() or google_account!=account:raise OSError()
+                    reply=google_http(path,access,maxResults=100,**args)
+                    yield from reply.get('items',[])
+                    if not reply.get('nextPageToken'):return
+                    args['pageToken']=reply['nextPageToken']
+                raise ValueError()
+            today=dt.date.today()
+            end=(today+dt.timedelta(days=42)).isoformat()
+            tasks=[]
+            for group in pages('users/@me/lists'):
+                key=group['id']
+                for task in pages('lists/'+quote(key,safe='')+'/tasks',showCompleted='false',
+                                  dueMin=today.isoformat()+'T00:00:00Z',dueMax=end+'T00:00:00Z'):
+                    due=(task.get('due') or '')[:10]
+                    if due and not task.get('deleted') and task.get('status')!='completed':
+                        tasks.append(dict(name=task.get('title') or 'Task',day=due,id=key+'/'+task['id'],
+                                          list=group.get('title','Google Tasks'),all_day=True,start=due,google=True))
+            view=dict(state='ok',tasks=tasks)
+        except Exception:
+            view=dict(google_view,state='stale' if google_view.get('tasks') else 'error')
+        with google_lock:
+            if account==google_account:google_view=view
+    finally:google_busy.release()
+
+
 def update(name, force=False):
     fn, interval = sources[name]
     with lock:
         if sleeping.is_set() or name in busy or (not force and time.monotonic() - last.get(name, -1e9) < interval):
             return
         busy.add(name)
+        snapshot=calendars() if name=='calendar' else None
         last[name] = time.monotonic()
     try:
         result = fn()
         with lock:
+            if name=='calendar' and snapshot!=calendars():return
             if result['state'] == 'ok':
                 result['updated'] = dt.datetime.now().astimezone().strftime('%d %b %H:%M')
                 cache[name] = result
@@ -2596,6 +2837,51 @@ button.tap-row{display:block;text-align:left;cursor:pointer;color:inherit;backgr
 @media(max-width:680px),(orientation:portrait){
 .faith-view{height:auto;min-height:100%;grid-template-rows:auto auto auto auto}.faith-board{display:flex;flex-direction:column}.faith-hero{min-height:273px}.faith-sky{min-height:140px}.faith-list{min-height:302px}.faith-foot{flex-wrap:wrap}.faith-week button{font-size:12px}.faith-dots i{width:5px}.faith-dots{gap:2px}.faith-now strong{font-size:23px}.faith-week{gap:1px}.faith-desc{max-height:170px}.faith-heading h2{font-size:18px}
 }
+.faith-view{grid-template-rows:auto minmax(274px,1fr) auto auto auto;gap:clamp(6px,1.35vh,14px)}
+.faith-board{min-height:0}.faith-heading .faith-right{max-width:48%;overflow:hidden}
+.faith-heading .faith-right b,.faith-heading .faith-right div{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.faith-list{padding:clamp(9px,2vh,20px);gap:3px}
+.faith-week{grid-template-columns:repeat(14,minmax(46px,1fr));overflow-x:auto;gap:3px;position:relative;padding:4px;scrollbar-width:none}
+.faith-week::-webkit-scrollbar,.holy-bar::-webkit-scrollbar{display:none}
+.faith-week button{position:relative;padding:5px 0;min-height:52px;font-size:12px}
+.faith-week button b{display:block;font-size:17px;margin-top:2px}
+.faith-week button.future:not(.selected){color:#b4d2f6}
+.faith-week button.future .faith-dots{visibility:hidden}
+.faith-dots{gap:3px;margin-top:4px}
+.faith-dots i{width:6px;height:4px}
+.faith-week .feast:after,.faith-week .minor-feast:after,.calendar-full .day.feast:after,.calendar-full .day.minor-feast:after{position:absolute;top:6px;left:4px;width:5px;height:5px;border-radius:50%;background:#f0c988;content:""}
+.faith-week .minor-feast:after,.calendar-full .day.minor-feast:after{background:#818998}
+.holy-bar{display:flex;align-items:center;gap:10px;white-space:nowrap;overflow-x:auto;min-width:0;padding:0 4px;min-height:35px;font-size:14px;scrollbar-width:none}
+.holy-bar strong{color:#c6d1e2;font-size:13px}.holy-tag{font:inherit;display:block;padding:7px 12px;border:1px solid #5b503f;border-radius:11px;background:#29261f;color:#ffdeaa;font-weight:600}
+button.holy-tag{cursor:pointer}.holy-tag.secondary{background:#1a1d22;border-color:#353a43;color:#a1a8b3}
+.agenda-event.other-rite *{color:#949eac!important}.agenda-event.main-rite *{color:#f1d097!important}.agenda-event.main-rite .agenda-time,.agenda-event.other-rite .agenda-time{font-size:12px;min-width:73px}
+.prayer-row:disabled{opacity:1;cursor:default}
+.faith-place{margin:8px 0 16px}.city-name{color:#c2dcff;font-weight:600;overflow-wrap:anywhere;text-align:right}
+.place-input,.feed-inputs{display:grid;gap:8px;align-items:center;grid-template-columns:minmax(80px,1fr) auto auto}
+.feed-inputs{grid-template-columns:1fr 1.65fr}.feed-inputs>div{min-width:0}
+.place-input input,.feed-inputs input,.task-connect input{background:#10151e;color:#f0f4fc;border:1px solid #3b4657;border-radius:10px;padding:10px 12px;font:inherit;min-width:0;width:100%;height:44px}
+.place-matches{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px}
+.place-matches button{margin-top:5px;white-space:normal;text-align:left}.place-matches small{display:block;color:#b0bed3;font-weight:400}
+.task-connect{margin:14px 0;padding:13px;border-radius:13px;background:#121822;border:1px solid #344055}
+.task-connect summary{cursor:pointer;font-weight:600;padding:5px}
+.task-connect code{display:block;padding:8px 0;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+.task-connect .btn{margin:8px 6px 0 0}.setting-pane .segments{flex-wrap:wrap}
+@media(max-height:560px),(max-width:850px){
+.faith-view{grid-template-rows:auto minmax(244px,1fr) auto auto auto;gap:5px}
+.faith-heading h2{font-size:18px}.faith-heading .faith-right div{font-size:11px}
+.faith-week{grid-template-columns:repeat(14,minmax(42px,1fr));gap:1px;padding:3px}
+.faith-week button{min-height:44px;font-size:11px;padding:2px 0}.faith-week button b{font-size:15px}
+.faith-list{padding:6px 9px;gap:1px}.prayer-row{min-height:39px}.faith-desc{padding:6px 10px}
+.holy-bar{min-height:31px}.holy-tag{font-size:13px;padding:5px 9px}
+.faith-week .feast:after,.faith-week .minor-feast:after{top:3px;left:2px;width:4px;height:4px}
+.faith-now strong{font-size:21px}.faith-foot{font-size:11px}.faith-foot button{min-height:30px;padding:4px 9px}
+}
+@media(max-width:680px),(orientation:portrait){
+.faith-view{grid-template-rows:auto auto auto auto auto;grid-template-columns:minmax(0,1fr)}
+.feed-inputs{grid-template-columns:1fr}.place-input{grid-template-columns:1fr 1fr}.place-input input{grid-column:1/-1}
+}
+.faith-view{grid-template-columns:minmax(0,1fr)}.faith-now strong{overflow-wrap:normal}
+
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><div class="bar-pair"><button class="btn small" id="refreshBtn" aria-label="Refresh" title="Refresh"><span class="refresh-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></span><span id="refreshLabel" class="bar-word" aria-live="polite">Refresh</span></button><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg><span class="bar-word">Sleep</span></button></div></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
 <h2 id="bedTitle">Ready for sleep?</h2>
 <p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
@@ -2631,7 +2917,7 @@ var settingsToken='';
 var unlockTimer;
 function lockSettings(redraw){updateConfirm='';if(settingsToken)saveJson('/api/settings/lock',{token:settingsToken},function(){});settingsUnlocked=false;settingsToken='';clearTimeout(unlockTimer);if(redraw)render()}
 function opened(r){if(tab!=='Settings'){saveJson('/api/settings/lock',{token:r.token},function(){});return}settingsUnlocked=true;settingsToken=r.token||'';clearTimeout(unlockTimer);unlockTimer=setTimeout(function(){lockSettings(tab==='Settings')},Math.min(300,Number(pref.lockAfter)||300)*1000);render()}
-var pinSet=false;
+var pinSet=false,pinLength=0;
 var content=document.getElementById('content');
 var nav=document.getElementById('tabs');
 function el(tag,text,cls){var x=document.createElement(tag);if(text!==undefined)x.textContent=text;if(cls)x.className=cls;return x}
@@ -2675,7 +2961,7 @@ var miniMonth=new Date();miniMonth=new Date(miniMonth.getFullYear(),miniMonth.ge
 function todayEntries(d){var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1),today=dateKey(now);return (d.agenda||[]).filter(function(e){if(e.all_day)return e.day===today||(e.start<=today&&e.end&&e.end>today);if(!e.start)return false;var a=new Date(e.start),b=new Date(e.end||e.start);return a<de&&(b>ds||a>=ds)});}
 function eventColor(e,i){var colors=[['#9bc3ff','#294a72'],['#82e4b3','#28513f'],['#ffbc79','#69462b'],['#c7a5ff','#4e3869'],['#ff9299','#67333e'],['#7bd8df','#254f57']];if(e.color&&/^#[0-9a-f]{6}$/i.test(e.color))return [e.color,'#252a34'];return colors[i%colors.length];}
 // Preferences stay in this browser. The PIN and all connections stay on the server.
-var defaults={barStyle:'both',faith:'off',faithCity:'Muscat',asr:'standard',method:'3',shema:'',nightfall:'tzeit85deg',testament:'both',bible:'web',prayer0:'07:00',prayer1:'12:00',prayer2:'19:00',clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
+var defaults={autoPIN:'on',taskSource:'both',eventFilter:'all',trelloToday:'show',church:'catholic',orthoDate:'modern',jewish:'orthodox',region:'diaspora',otherFaith:'hide',barStyle:'both',faith:'off',faithCity:'Muscat',asr:'standard',method:'3',shema:'',nightfall:'tzeit85deg',testament:'both',bible:'web',prayer0:'07:00',prayer1:'12:00',prayer2:'19:00',clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
 var pref={}, section='Display';
 try{pref=JSON.parse(localStorage.getItem('fire_display_v7')||'{}')||{}}catch(e){}
 Object.keys(defaults).forEach(function(k){if(typeof pref[k]!=='string')pref[k]=defaults[k]});
@@ -2683,12 +2969,160 @@ var faithLabels={islam:'Islam',christianity:'Christianity',judaism:'Judaism'};
 var faithRows={islam:['Fajr','Dhuhr','Asr','Maghrib','Isha'],christianity:['Morning prayer','Midday prayer','Evening prayer'],judaism:['Shacharit','Mincha','Maariv']};
 var faithOffset=0,faithStore={},faithPending={},prayerLog={},doneLog={},taskPending={};
 try{prayerLog=JSON.parse(localStorage.getItem('fire_prayers_v1')||'{}')||{};doneLog=JSON.parse(localStorage.getItem('fire_done_v1')||'{}')||{}}catch(e){}
-function faithNow(){var n=new Date();return new Date(n.getTime()+240*60000)}
-function gulfDate(offset){return new Date(faithNow().getTime()+offset*86400000).toISOString().slice(0,10)}
+var schools={standard:'Standard',hanafi:'Hanafi',shafii:'Shafi‘i',maliki:'Maliki',hanbali:'Hanbali'};
+var churches={catholic:'Catholic',protestant:'Protestant',anglican:'Anglican',orthodox:'Eastern Orthodox'};
+var movements={orthodox:'Orthodox',conservative:'Conservative',reform:'Reform',reconstructionist:'Reconstructionist'};
+var hebYears={},holyPending={},holyRetry={},zoneClocks={};
+function pairs(obj){return Object.keys(obj).map(function(k){return [k,obj[k]]})}
+function locationZone(){return pref.place?pref.place.zone:'Asia/Muscat'}
+function partsAt(d,zone){
+ if(!zoneClocks[zone])zoneClocks[zone]=new Intl.DateTimeFormat('en-GB',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+ var a={};zoneClocks[zone].formatToParts(d).forEach(function(p){a[p.type]=Number(p.value)});
+ return Date.UTC(a.year,a.month-1,a.day,a.hour%24,a.minute)
+}
+function faithNow(){
+ try{return new Date(partsAt(new Date(),locationZone()))}
+ catch(e){return new Date(Date.now()+240*60000)}
+}
+function minutesUntil(day,minutes){
+ var start=new Date(),zone=locationZone(),target=Date.parse(day+'T00:00:00Z')+minutes*60000;
+ var now=Math.floor(start.getTime()/60000)*60000,instant=target+now-partsAt(start,zone);
+ for(var i=0;i<2;i++)instant+=target-partsAt(new Date(instant),zone);
+ return Math.round((instant-now)/60000)
+}
+function locationPicker(box){
+ var area=add(box,'div',undefined,'faith-place'),heading=add(area,'div',undefined,'option');
+ add(heading,'strong','Prayer location');
+ var current=add(heading,'span','','city-name');
+ function show(){current.textContent=(pref.place?pref.place.name:pref.faithCity)+' · '+locationZone().replace(/_/g,' ')}
+ show();
+ var row=add(area,'div',undefined,'place-input');
+ var q=add(row,'input');q.type='search';q.placeholder='Search city or town';q.setAttribute('aria-label','Find a city');
+ var find=button(row,'Search','btn primary',search);
+ var gps=button(row,'Use device','btn',function(){
+    if(!navigator.geolocation){hint.textContent='Location is unavailable here. Search for your city.';return}
+    gps.disabled=true;hint.textContent='Waiting for location permission…';
+    navigator.geolocation.getCurrentPosition(function(r){
+      gps.disabled=false;
+      var zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+      choose({name:'My location',lat:+r.coords.latitude.toFixed(2),lon:+r.coords.longitude.toFixed(2),zone:zone})
+    },function(){gps.disabled=false;hint.textContent='Location unavailable. Search for your city instead.'},{enableHighAccuracy:false,timeout:9000,maximumAge:180000})
+ });
+ var matches=add(area,'div',undefined,'place-matches');
+ var deviceZone=Intl.DateTimeFormat().resolvedOptions().timeZone||'';
+ if(deviceZone.indexOf('/')>0&&deviceZone!==locationZone()){
+   var nearby=deviceZone.split('/').pop().replace(/_/g,' ');
+   button(matches,'Search near '+nearby,'btn small',function(){q.value=nearby;search()})
+ }
+ var hint=add(area,'p','Search worldwide via Open-Meteo and GeoNames. Device uses approximate coordinates and the tablet’s time zone. Times use your selected location.','note');
+ function choose(v){
+   if(!document.body.contains(area))return;
+   try{partsAt(new Date(),v.zone)}catch(e){hint.textContent='This time zone is unavailable on the tablet. Choose a nearby city.';return}
+   pref.place=v;pref.faithCity=v.name;faithOffset=0;saveView();show();clear(matches);q.value='';
+   hint.textContent='Saved · '+v.name+' · '+v.lat+', '+v.lon
+ }
+ function search(){
+   if(q.value.trim().length<2){hint.textContent='Enter at least two characters.';return}
+   find.disabled=true;clear(matches);hint.textContent='Searching…';
+   saveJson('/api/search-place',{token:settingsToken,query:q.value.trim()},function(r){
+     find.disabled=false;
+     if(!r.ok){hint.textContent=r.error||'Check your connection.';return}
+     hint.textContent=r.places.length?'Select a location · Open-Meteo / GeoNames':'No matches. Try a nearby town.';
+     r.places.forEach(function(v){
+        var b=button(matches,undefined,'btn',function(){choose(v)});
+        add(b,'b',v.name);add(b,'small',v.area||v.zone)
+     })
+   })
+ }
+ q.onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();search()}}
+}
+function holyYear(y){
+ var key=y+pref.region;
+ if(!hebYears[key]&&!holyPending[key]&&!(holyRetry[key]>Date.now())){
+   holyPending[key]=true;
+   saveJson('/api/jewish-year',{year:y,israel:pref.region==='israel'},function(r){
+     delete holyPending[key];if(r.ok)hebYears[key]=r.events;else holyRetry[key]=Date.now()+180000;
+     if(tab==='Calendar'||tab==='Faith')renderQuiet()
+   })
+ }
+ return hebYears[key]||{}
+}
+function easterDay(y,east){
+ var f=Math.floor,a=y%19;
+ if(east){
+   var d=(19*a+15)%30,e=(2*(y%4)+4*(y%7)-d+34)%7;
+   return new Date(y,2,22+d+e+f(y/100)-f(y/400)-2)
+ }
+ var b=f(y/100),c=y%100,h=(19*a+b-f(b/4)-f((b-f((b+8)/25)+1)/3)+15)%30;
+ var l=(32+2*(b%4)+2*f(c/4)-h-c%4)%7;
+ return new Date(y,2,22+h+l-7*f((a+11*h+22*l)/451))
+}
+function churchEvents(d){
+ var y=d.getFullYear(),branch=pref.church,east=branch==='orthodox',out=[];
+ var fixed=east&&pref.orthoDate==='julian'?shift(d,-(Math.floor(y/100)-Math.floor(y/400)-2)):d;
+ var md=(fixed.getMonth()+1)+'-'+fixed.getDate();
+ var holiday={'12-25':'Christmas','1-6':east?'Theophany':'Epiphany','3-25':'Annunciation'}[md];
+ if(holiday)out.push(holiday);
+ if(branch==='catholic'&&md==='8-15')out.push('Assumption of Mary');
+ if(branch==='catholic'&&md==='11-1')out.push('All Saints’ Day');
+ if(branch==='anglican'&&md==='12-28')out.push('Holy Innocents');
+ if(branch==='protestant'&&md==='10-31')out.push('Reformation Day');
+ if(east&&md==='8-15')out.push('Dormition');
+ var delta=Math.round((d-easterDay(y,east))/86400000);
+ var name=({'-7':'Palm Sunday','-3':'Holy Thursday','-2':'Good Friday',0:east?'Pascha':'Easter Sunday',39:'Ascension',49:'Pentecost'})[delta];
+ if(name)out.push(name);
+ if(east&&delta===-48)out.push('Clean Monday');
+ if(!east&&delta===-46)out.push('Ash Wednesday');
+ if(!out.length&&d.getDay()===0)out.push(branch==='catholic'?'Sunday Mass':east?'Divine Liturgy':'Sunday worship');
+ return out
+}
+var lunarDays={'1 Muh':'1-1','10 Muh':'1-10','12 Rab I':'3-12','27 Raj':'7-27','1 Ram':'9-1','27 Ram':'9-27','1 Shaw':'10-1','9 Dhu H':'12-9','10 Dhu H':'12-10'};
+function ceremonies(day,live){
+ if(!faithRows[pref.faith])return [];
+ var d=parseDay(day),all=[];
+ [pref.faith].concat(pref.otherFaith==='show'?Object.keys(faithLabels).filter(function(k){return k!==pref.faith}):[]).forEach(function(k){
+   var list=[];
+   if(k==='christianity')list=churchEvents(d);
+   if(k==='judaism'){
+     list=(holyYear(d.getFullYear())[day]||[]).slice();
+     if(d.getDay()===6)list.push('Shabbat');
+     if(d.getDay()===5)list.push('Shabbat begins at sunset')
+   }
+   if(k==='islam'){
+     var h=live&&live.hijri||lunarDays[hijriText(d,false)];
+     var special=({'1-1':'Islamic New Year','1-10':'Ashura','3-12':'Mawlid','7-27':'Isra and Mi‘raj','9-1':'Ramadan begins','9-27':'Laylat al-Qadr · commonly observed','10-1':'Eid al-Fitr','12-9':'Day of Arafah','12-10':'Eid al-Adha'})[h];
+     if(special)list.push(special);
+     if(d.getDay()===5)list.push('Jumu‘ah')
+   }
+   list.forEach(function(name){all.push({day:day,start:day,all_day:true,ceremony:k,name:name,muted:k!==pref.faith})})
+ });
+ return all
+}
+function ceremonyBar(wrap,day,live){
+ var bar=add(wrap,'div',undefined,'holy-bar'),items=ceremonies(day,live),next=false;
+ if(!items.length){
+   for(var j=1;j<=7;j++){
+     var future=dateKey(shift(parseDay(day),j));if(future>faithDate(7))break;
+     var coming=ceremonies(future).filter(function(e){return !e.muted});
+     if(coming.length){items=coming;next=true;break}
+   }
+ }
+ add(bar,'strong',next?'Coming up':'Observances');
+ if(!items.length)add(bar,'span','No observances listed for this day.','faith-muted');
+ items.forEach(function(e){
+   var dayOffset=Math.round((parseDay(e.day)-parseDay(faithDate(0)))/86400000);
+   var label=(next?shortDate(e.day)+' · ':'')+e.name+' · '+faithLabels[e.ceremony];
+   if(next)button(bar,label,'holy-tag',function(){faithOffset=dayOffset;renderQuiet()});
+   else add(bar,'span',label,'holy-tag'+(e.muted?' secondary':''))
+ });
+ if((pref.faith==='judaism'||pref.otherFaith==='show')&&holyRetry[day.slice(0,4)+pref.region]>Date.now())add(bar,'span','Hebcal holidays unavailable','faith-muted')
+}
+
+function faithDate(offset){return new Date(faithNow().getTime()+offset*86400000).toISOString().slice(0,10)}
 function faithTime(t){return t==null?'—':headerTime(new Date(2000,0,1,0,t))}
 function faithParams(day){
  var k=pref.faith;
- return {kind:k,date:day,city:pref.faithCity,variant:k==='islam'?pref.asr:k==='judaism'?pref.shema:pref.testament,
+ return {kind:k,date:day,city:pref.faithCity,place:pref.place||null,variant:k==='islam'?pref.asr:k==='judaism'?pref.shema:pref.testament,
  method:k==='islam'?pref.method:k==='judaism'?pref.nightfall:pref.bible}
 }
 function faithRead(day,force){
@@ -2716,22 +3150,48 @@ function saveView(){
  try{localStorage.setItem('fire_display_v7',JSON.stringify(pref));if(note){note.textContent='Saved on this browser';note.className='success'}}
  catch(e){if(note){note.textContent='Storage unavailable · Changes last until reload';note.className='error'}}
 }
+function faithProfile(box,title,key,options,fields,draw){
+ var row=add(box,'div',undefined,'option');add(row,'strong',title);
+ segments(row,pairs(options),pref[key],function(v){
+    if(v===pref[key])return;
+    var saved=pref.profiles||{};
+    var record={};fields.forEach(function(field){record[field]=pref[field]});
+    saved[key+'-'+pref[key]]=record;pref.profiles=saved;pref[key]=v;
+    var dest=saved[key+'-'+v]||{};
+    fields.forEach(function(field){pref[field]=dest[field]!==undefined?dest[field]:defaults[field]});
+    saveView();draw()
+ },title)
+}
+function cityLabel(day){
+ var zone=locationZone(),label=pref.faithCity;
+ if(zone==='Asia/Muscat')return label+' · GST';
+ try{
+    var stamp=Date.parse(day+'T12:00:00Z'),gap=(partsAt(new Date(stamp),zone)-stamp)/60000;
+    return label+' · UTC'+(gap>=0?'+':'−')+Math.floor(Math.abs(gap)/60)+(gap%60?':'+('0'+Math.abs(gap%60)).slice(-2):'')
+ }catch(e){return label}
+}
+
 function faithSettings(pane){
  var opts=add(pane,'div',undefined,'option faith-choice');add(opts,'strong','Faith tab');
  var extra=add(pane,'div',undefined,'faith-options');
  function draw(){
    clear(extra);var k=pref.faith;
    if(!faithRows[k]){add(extra,'p','Choose a tradition to show the tab. Turning it off keeps your check-ins and stops requests.','note');return}
-   if(k!=='christianity')option(extra,'Location','faithCity',['Muscat','Sohar','Nizwa','Sur','Salalah'].map(function(v){return [v,v]}));
+   locationPicker(extra);
+   option(extra,'Other faiths’ observances','otherFaith',[['hide','Hide'],['show','Show in grey']]);
    if(k==='islam'){
-     option(extra,'Asr school','asr',[['standard','Standard'],['hanafi','Hanafi']]);
+     option(extra,'Asr school','asr',pairs(schools));
      option(extra,'Calculation','method',[['3','MWL'],['4','Umm al-Qura'],['1','Karachi'],['8','Gulf']]);
      add(extra,'p','Standard uses the Shafi‘i, Maliki and Hanbali Asr calculation. MWL is the Muslim World League. AlAdhan times and Hijri dates can differ from local mosque times and moon sightings.','note')
    }else if(k==='judaism'){
+     faithProfile(extra,'Movement','jewish',movements,['region','shema','nightfall'],draw);
+     option(extra,'Festival calendar','region',[['diaspora','Diaspora'],['israel','Israel']]);
      option(extra,'Latest Shema','shema',[['','Gra'],['MGA','Magen Avraham']]);
      option(extra,'Nightfall','nightfall',[['tzeit85deg','8.5°'],['tzeit42min','+42 min'],['tzeit72min','+72 min']]);
-     add(extra,'p','Hebcal shows sunrise for Shacharit, earliest Mincha and your chosen nightfall for Maariv. These are reference times. Check local practice with your community.','note')
+     add(extra,'p','Each movement saves its own festival calendar and timing choices. Choose the settings used in your community. Hebcal shows sunrise for Shacharit, earliest Mincha and your chosen nightfall for Maariv. These are reference times. Check local practice with your community.','note')
    }else{
+     faithProfile(extra,'Tradition','church',churches,['testament','bible','prayer0','prayer1','prayer2','orthoDate'],draw);
+     if(pref.church==='orthodox')option(extra,'Orthodox fixed feasts','orthoDate',[['modern','New calendar'],['julian','Julian']]);
      option(extra,'Reading plan','testament',[['old','Old Testament'],['new','New Testament'],['both','Alternate']]);
      option(extra,'Translation','bible',[['web','World English'],['kjv','King James']]);
      var line=add(extra,'div',undefined,'faith-inputs'),warn=add(extra,'div','','note');warn.setAttribute('role','status');
@@ -2743,9 +3203,9 @@ function faithSettings(pane){
          warn.textContent='';a.forEach(function(t,j){pref['prayer'+j]=t});saveView()
        };return field
      });
-     add(extra,'p','Choose personal prayer times in Oman time. The daily reading rotates through a short selection from Bible API.','note')
+     add(extra,'p','Choose personal prayer times in the selected time zone. Each tradition saves its own times and readings. The daily reading rotates through a short selection from Bible API.','note')
    }
-   add(extra,'p','Tap a prayer to mark it or undo it. Your seven-day view uses Oman dates. Check-ins stay in this browser.','note')
+   add(extra,'p','Review the last week and preview the next seven days. Check-ins stay on this device. Calendar observances are a selection and may differ by community. Islamic calendar estimates can differ from moon sightings. Jewish festivals use Hebcal.com (CC BY 4.0).','note')
  }
  segments(opts,[['off','Off'],['islam','Islam'],['christianity','Christianity'],['judaism','Judaism']],pref.faith,function(k){
     pref.faith=k;faithOffset=0;faithTabs();saveView();renderTabs();draw()
@@ -2784,24 +3244,25 @@ function faithArt(times,min,next,history){
 }
 function renderFaith(force){
  var key=pref.faith,names=faithRows[key];if(!names)return;
- var isC=key==='christianity',isJ=key==='judaism',past=faithOffset!==0;
- var day=gulfDate(faithOffset),dt=parseDay(day),now=faithNow(),minute=now.getUTCHours()*60+now.getUTCMinutes();
+ var isC=key==='christianity',isJ=key==='judaism',past=faithOffset!==0,future=faithOffset>0;
+ var day=faithDate(faithOffset),dt=parseDay(day),now=faithNow(),minute=now.getUTCHours()*60+now.getUTCMinutes();
  var load=faithRead(day,force),a=(load&&load.data)||{},times=a.times||[];
  if(isC)times=[0,1,2].map(function(i){var v=pref['prayer'+i].split(':');return (+v[0])*60+Number(v[1])});
  var next=past?-1:times.findIndex(function(t){return t>minute}),tomorrow=!past&&times.length&&next<0;
  var after=!past&&a.sunset!=null&&minute>=a.sunset;
- var following=(!isC&&(tomorrow||after))?faithRead(gulfDate(1),force):null;
+ var following=(!isC&&(tomorrow||after))?faithRead(faithDate(1),force):null;
  var other=following&&following.data,at=tomorrow?(isC?times[0]:other&&other.times[0]):times[next];
  var wrap=add(content,'div',undefined,'faith-view'),top=add(wrap,'div',undefined,'faith-heading');
  var dateBox=add(top,'div'),cal=after?(other?other.calendar:null):a.calendar;
  add(dateBox,'h2',isC?'Daily prayer':cal||faithLabels[key]);
  add(dateBox,'div',dt.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric'})+(after&&other?' · after sunset':''),'faith-muted');
- var meta=isC?'Personal times':isJ?(pref.shema||'Gra')+' · '+({'tzeit85deg':'8.5°','tzeit42min':'+42 min','tzeit72min':'+72 min'})[pref.nightfall]:(pref.asr==='hanafi'?'Hanafi':'Standard')+' · '+({'3':'MWL','4':'Umm al-Qura','1':'Karachi','8':'Gulf'})[pref.method];
- var loc=add(top,'div',undefined,'faith-right');add(loc,'b',isC?'Oman · GST':pref.faithCity+' · GST');add(loc,'div',meta,'faith-muted');
+ var meta=isC?churches[pref.church]:isJ?movements[pref.jewish]+' · '+(pref.shema||'Gra')+' · '+({'tzeit85deg':'8.5°','tzeit42min':'+42 min','tzeit72min':'+72 min'})[pref.nightfall]:schools[pref.asr]+' · '+({'3':'MWL','4':'Umm al-Qura','1':'Karachi','8':'Gulf'})[pref.method];
+ var loc=add(top,'div',undefined,'faith-right');add(loc,'b',cityLabel(day));add(loc,'div',meta,'faith-muted');
  var board=add(wrap,'div',undefined,'faith-board'),main=add(board,'section',undefined,'faith-hero'),details=add(main,'div',undefined,'faith-now');
  var left=add(details,'div'),eta=add(details,'div',undefined,'faith-right');
  var diff=at==null?null:at-minute+(tomorrow?1440:0);
- add(left,'small',past?'DAILY RECORD':tomorrow?'TOMORROW':'NEXT PRAYER');
+ if(at!=null)try{diff=minutesUntil(faithDate(tomorrow?1:0),at)}catch(e){}
+ add(left,'small',past?(future?'UPCOMING':'DAILY RECORD'):tomorrow?'TOMORROW':'NEXT PRAYER');
  add(left,'strong',past?shortDate(day):tomorrow?names[0]:names[next]||'—');
  if(past){button(eta,'Today','btn small',function(){faithOffset=0;renderQuiet()})}
  else{add(eta,'small',diff==null?(tomorrow?(following?'TIMES UNAVAILABLE':'LOADING…'):'OMAN TIME'):('IN '+(diff>=60?Math.floor(diff/60)+' H ':'')+diff%60+' MIN'));add(eta,'strong',faithTime(at))}
@@ -2815,39 +3276,47 @@ function renderFaith(force){
    var info=add(desc,'div',undefined,'faith-extra');
    add(info,'span',isJ?'Latest Shema':'Sunrise');add(info,'b',faithTime(isJ?a.shema:a.rise));
    add(info,'span','Sunset');add(info,'b',faithTime(a.sunset));
-   var event=after?(other&&other.event):a.event;if(event)add(desc,'div',event,'faith-event')
+   if(isJ&&a.event)add(desc,'div',a.event,'faith-event')
  }
  var list=add(board,'section',undefined,'faith-list'),head=add(list,'div',undefined,'faith-list-head'),count=prayerCount(day);
- add(head,'strong',past?'Prayers':'Today’s prayers');add(head,'b',count+' / '+names.length);
+ add(head,'strong',future?'Prayer times':past?'Prayers':'Today’s prayers');add(head,'b',future?'Preview':count+' / '+names.length);
  var bar=add(list,'div',undefined,'faith-bar');add(bar,'div').style.width=100*count/names.length+'%';
  var checked=prayerLog[prayerKey(day)]||{};
  names.forEach(function(name,i){
    var marked=!!checked[name];
    var row=button(list,undefined,'prayer-row'+(i===next?' next':'')+(marked?' recorded':''),function(){
+     if(future||day>faithDate(0))return;
      if(checked[name])delete checked[name];else checked[name]=true;
      prayerLog[prayerKey(day)]=checked;
      try{localStorage.setItem('fire_prayers_v1',JSON.stringify(prayerLog))}catch(e){alert('Check-in saved in memory only. Browser storage is unavailable.')}
      renderQuiet()
    });
-   row.setAttribute('aria-pressed',String(marked));var ico=add(row,'span',undefined,'prayer-icon');
+   row.disabled=future;row.setAttribute('aria-pressed',String(marked));var ico=add(row,'span',undefined,'prayer-icon');
    ico.innerHTML=marked?symbol('Tracker'):symbol(i===0?'Rise':i===names.length-1?'Night':'Sun');
    var text=add(row,'span',name);if(isJ)add(text,'small',['Sunrise','Earliest','Nightfall'][i]);
    add(row,'b',faithTime(times[i]))
  });
+ ceremonyBar(wrap,day,a);
  var week=add(wrap,'div',undefined,'faith-week');
- for(var n=-6;n<=0;n++)(function(offset){
-    var k=gulfDate(offset),value=prayerCount(k),d=parseDay(k);
+ for(var n=-6;n<=7;n++)(function(offset){
+    var k=faithDate(offset),value=prayerCount(k),d=parseDay(k);
     var b=button(week,undefined,offset===faithOffset?'selected':'',function(){faithOffset=offset;renderQuiet()});
-    b.setAttribute('aria-pressed',String(offset===faithOffset));b.setAttribute('aria-label',shortDate(k)+' · '+value+' of '+names.length+' prayers');
-    add(b,'span',offset===0?'Today':d.toLocaleDateString('en-GB',{weekday:'short'})+' '+d.getDate());
+    b.dataset.offset=offset;
+    b.setAttribute('aria-pressed',String(offset===faithOffset));b.setAttribute('aria-label',shortDate(k)+(offset>0?' · Preview':' · '+value+' of '+names.length+' prayers'));
+    if(offset>0)b.classList.add('future');
+    add(b,'span',offset===0?'Today':d.toLocaleDateString('en-GB',{weekday:'short'}));add(b,'b',String(d.getDate()));
+    var events=ceremonies(k,k===day?a:null);
+    if(events.length){b.title=events.map(function(e){return e.name}).join(' · ');b.classList.add(events[0].muted?'minor-feast':'feast')}
     var dots=add(b,'span',undefined,'faith-dots');names.forEach(function(name){add(dots,'i',undefined,(prayerLog[prayerKey(k)]||{})[name]?'marked':'')})
  })(n);
+ var sel=week.querySelector('.selected');
+ if(sel)week.scrollLeft=sel.offsetLeft-(week.clientWidth-sel.clientWidth)/2;
  var bottom=add(wrap,'div',undefined,'faith-foot');
  var source=isC?'Bible API · '+(a.testament==='old'?'Old Testament':a.testament==='new'?'New Testament':'Reading plan'):isJ?'Hebcal.com · Zmanim & Hebrew date':'AlAdhan · Local mosque times and dates may vary';
  if(following&&!following.ok)source='Tomorrow’s times and date are unavailable';
  add(bottom,'span',source+(load&&load.stale?' · Offline copy':load&&load.cached?' · Cached':''));
  if(load&&!load.ok||following&&!following.ok||load&&load.stale)button(bottom,'Retry','btn small',function(){clear(content);renderFaith(true)});
- else add(bottom,'span','Tap a prayer to mark or undo')
+ else add(bottom,'span',future?'Check-ins open on the day':'Tap a prayer to mark or undo')
 }
 
 function completionID(type,item,day){
@@ -2878,7 +3347,7 @@ function tapRow(parent,cls,type,item,day){
      var cutoff=dateKey(shift(new Date(),-120));
      Object.keys(doneLog).forEach(function(k){if(k.slice(0,10)<cutoff)delete doneLog[k]});
      try{localStorage.setItem('fire_done_v1',JSON.stringify(doneLog))}catch(e){alert('Saved in memory only. Browser storage is unavailable.')}
-     paint()
+     paint();if(type==='schedule'&&tab==='Home')renderQuiet()
    }
  });
  function paint(){
@@ -3376,32 +3845,102 @@ function taskDialog(list){
  modal.onkeydown=function(e){if(e.key==='Escape')close()};
  modal.onclick=function(e){if(e.target===modal)close()};entry.focus()
 }
-function renderTasks(panel){
- var t=data.todo||{},enabled=t.state&&t.state!=='unconfigured',today=dateKey(new Date()),items=[];
- if(enabled){
-   var h=panel.querySelector('h2');h.classList.add('task-heading');
-   if(t.name){
-     var plus=button(h,'+','task-plus',function(){taskDialog(t.name)});
-     plus.setAttribute('aria-label','Add Microsoft To Do task');plus.title='Add to '+t.name
-   }
-   if(t.state==='loading')add(panel,'div','Checking To Do…','note');
-   if(t.message)add(panel,'div',(t.state==='stale'?'Cached · ':'')+t.message,'note');
-   (t.tasks||[]).forEach(function(v){
-     if(v.date===today)items.push({name:v.title,id:v.id,done:v.done,ms:true,list:'To Do · '+t.name})
+function connections141(parent){
+ add(parent,'h3','Today’s tasks','subhead');
+ option(parent,'Task sources','taskSource',[['both','Both'],['ms','Microsoft'],['google','Google Calendar']]);
+ option(parent,'Calendar entries','eventFilter',[['all','All events'],['allDay','All day'],['tasks','Google Tasks only']]);
+ option(parent,'Trello cards','trelloToday',[['show','Show'],['hide','Hide']]);
+ add(parent,'p','Google includes events from your connected calendars and dated Google Tasks. Event check-offs stay on this tablet and also mark Schedule.','note');
+ add(parent,'h3','Google Calendars','subhead');
+ var list=add(parent,'div'),inputs=add(parent,'div',undefined,'feed-inputs');
+ var name=field(inputs,'Calendar name','text','feedName','School or family');
+ var url=field(inputs,'Secret iCal address','password','feedUrl','https://calendar.google.com/…ics');
+ var msg=add(parent,'p','', 'note');
+ var connect=button(parent,'Connect calendar','btn primary',function(){
+   send({action:'add',address:url.value.trim(),name:name.value.trim()})
+ });
+ function send(req){
+   req.token=settingsToken;connect.disabled=true;
+   saveJson('/api/calendars',req,function(r){
+     connect.disabled=false;
+     if(!r.ok){msg.textContent=r.error||'Could not load calendars.';return}
+     clear(list);
+     r.calendars.forEach(function(x){
+       var line=add(list,'div',undefined,'option');add(line,'strong',x.name);
+       button(line,'Remove','btn small',function(){if(confirm('Disconnect '+x.name+' from this dashboard?'))send({action:'remove',id:x.id})})
+     });
+     msg.textContent=r.calendars.length+' of 10 connected · Use the secret iCal address from each Google Calendar’s integration settings.';
+     if(req.action!=='list'){
+       if(req.action==='add'){url.value='';name.value=''}
+       monthGeneration++;monthViews={};monthPending={};delete data.calendar;sync(true)
+     }
    })
  }
- var d=data.trello||{state:'loading'};
- if(!enabled&&!statusMessage(panel,d))return;
- if(enabled&&['stale','error'].indexOf(d.state)>=0)add(panel,'div',d.state==='error'?'Trello unavailable.':'Cached Trello tasks.','note');
- var cards=[];
- (d.lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){
-   if(c.due&&!c.done){var due=new Date(c.due);if(!isNaN(due.getTime())&&dateKey(due)===today)cards.push({name:c.name,id:c.id,list:l.name,due:due})}
- })});
- cards.sort(function(a,b){return a.due-b.due});
- items=items.concat(cards);
- if(!items.length&&(!enabled||t.state==='ok'))add(panel,'p',enabled?'No open tasks due today.':'No open cards due today.','empty');
- items.forEach(function(c){var row=tapRow(panel,'list-item task-row',c.ms?'ms':'trello',c,today);add(row,'div',c.name,'task-title');add(row,'div',(c.due?localTime(c.due)+' · ':'')+c.list,'muted')})
+ send({action:'list'});
+ var section=add(parent,'details',undefined,'task-connect');
+ add(section,'summary','Google Tasks · optional');
+ var info=add(section,'div');
+ function load(){
+   saveJson('/api/google',{token:settingsToken,action:'status'},function(r){
+     clear(info);
+     if(!r.ok){add(info,'p','Unlock Settings again to continue.','note');return}
+     if(r.connected){
+       add(info,'p','Connected · Open tasks with due dates appear automatically. Check-offs are local.','success');
+       button(info,'Disconnect Google Tasks','btn',function(){
+         if(confirm('Remove Google Tasks access from this dashboard?'))saveJson('/api/google',{token:settingsToken,action:'disconnect'},function(r){if(r.ok){load();sync(true)}})
+       });return
+     }
+     add(info,'p','For tasks created with the Task option in Google Calendar, enable the Google Tasks API in Google Cloud. Create a Web application OAuth client. Register this exact redirect URI.','note');
+     add(info,'code','http://127.0.0.1:8080/google/callback');
+     var client=field(info,'Client ID','text','googleClient','…apps.googleusercontent.com');
+     var secret=field(info,'Client secret','password','googleSecret','Saved on this device only');
+     var status=add(info,'div',undefined,'note');
+     button(info,'Prepare Google sign-in','btn',function(){
+       saveJson('/api/google',{token:settingsToken,action:'start',client:client.value,secret:secret.value},function(res){
+         if(!res.ok){status.textContent=res.error||'Unable to start sign-in.';return}
+         secret.value='';status.textContent='Open this one-time address in Silk on this tablet before Settings locks. After signing in, return and check the connection.';
+         var address=add(status,'code',res.url);
+         button(status,'Copy address','btn small',function(){
+           if(navigator.clipboard)navigator.clipboard.writeText(res.url).then(function(){address.textContent='Copied · '+res.url},function(){address.textContent=res.url})
+         });button(status,'Check connection','btn small',load)
+       })
+     })
+   })
+ }
+ section.ontoggle=function(){if(section.open)load()};
 }
+function renderTasks(panel){
+ var t=data.todo||{},ms=pref.taskSource!=='google',google=pref.taskSource!=='ms',today=dateKey(new Date()),items=[];
+ function info(text){add(panel,'div',text,'note')}
+ if(ms&&t.state&&t.state!=='unconfigured'){
+   var h=panel.querySelector('h2');h.classList.add('task-heading');
+   if(t.name)button(h,'+','task-plus',function(){taskDialog(t.name)}).setAttribute('aria-label','Add Microsoft To Do task');
+   if(t.state==='loading')info('Checking To Do…');
+   if(t.message)info(t.message);
+   (t.tasks||[]).forEach(function(v){if(v.date===today)items.push({name:v.title,id:v.id,done:v.done,kind:'ms',list:'To Do · '+t.name})})
+ }
+ if(google){
+   var c=data.calendar||{},g=data.google||{};
+   if(g.state==='error'||g.state==='stale')info('Google Tasks could not refresh.');
+   (g.tasks||[]).forEach(function(x){if(x.day===today)items.push(Object.assign({},x,{kind:'google',list:'Google · '+x.list}))});
+   if(pref.eventFilter!=='tasks'){
+     if(c.partial&&c.partial.length)info('Unavailable · '+c.partial.join(', '));
+     todayEntries(c).forEach(function(e){
+       if(pref.eventFilter==='allDay'&&!e.all_day)return;
+       items.push(Object.assign({},e,{kind:'schedule',list:(e.all_day?'All day':headerTime(new Date(e.start)))+' · '+(e.source||'Calendar')}))
+     })
+   }
+ }
+ if(pref.trelloToday==='show'){
+   var cards=[];
+   ((data.trello||{}).lists||[]).forEach(function(l){(l.cards||[]).forEach(function(c){
+     if(c.due&&!c.done){var due=new Date(c.due);if(!isNaN(due.getTime())&&dateKey(due)===today)cards.push({name:c.name,id:c.id,list:headerTime(due)+' · '+l.name,due:due,kind:'trello'})}
+   })});cards.sort(function(a,b){return a.due-b.due});items=items.concat(cards)
+ }
+ if(!items.length)add(panel,'p','No tasks due today.','empty');
+ items.forEach(function(c){var row=tapRow(panel,'list-item task-row',c.kind,c,today);add(row,'div',c.name,'task-title');add(row,'div',c.list,'muted')})
+}
+
 function monthRequest(force){var key=monthKey(calendarMonth),old=monthViews[key],generation=monthGeneration;if(monthPending[key]||(!force&&old&&Date.now()-old.at<300000))return;monthPending[key]=true;var x=new XMLHttpRequest();x.open('GET','/api/month?month='+key);x.timeout=25000;function finish(result){if(generation!==monthGeneration)return;delete monthPending[key];monthViews[key]={data:result,at:Date.now()};var keys=Object.keys(monthViews);if(keys.length>12)delete monthViews[keys[0]];if(tab==='Calendar'&&monthKey(calendarMonth)===key)renderQuiet()};x.onload=function(){try{finish(JSON.parse(x.responseText))}catch(e){finish({state:'error'})}};x.onerror=x.ontimeout=function(){finish({state:'error'})};x.send()}
 function dayEvents(items,key){var d=parseDay(key),end=new Date(d.getFullYear(),d.getMonth(),d.getDate()+1),next=dateKey(end);return items.filter(function(e){if(e.all_day)return (e.start||e.day)<next&&(e.end?e.end>key:e.day===key);if(!e.start)return e.day===key;var a=new Date(e.start),b=new Date(e.end||e.start);return a<end&&(b>d||a>=d)})}
 function trackerWrite(path,payload,msg,after){if(habitBusy)return;habitBusy=true;msg.textContent='Saving…';saveJson(path,payload,function(r){habitBusy=false;if(r.ok){habitState=r.habits;after()}else{msg.textContent=r.error||'Could not save.';msg.className='error'}})}
@@ -3445,6 +3984,7 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
      items.push({name:c.name,id:c.id,list:l.name,day:dateKey(new Date(c.due)),start:c.due,task:true})
    }
  })});
+ items=items.concat((data.google||{}).tasks||[]);
  ((data.todo||{}).tasks||[]).forEach(function(t){
    items.push({name:t.title,id:t.id,done:t.done,day:t.date,start:t.date,all_day:true,microsoft:true})
  });
@@ -3467,7 +4007,8 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
      var tag=add(c,'small',firstDay?hd:parts[0],'hijri-day'+(firstDay?' month-start':''));
      tag.dataset.short=hd;tag.title=hijriText(date,true).replace(/ [0-9]+ AH$/,'')
    }
-   var es=dayEvents(items,iso);byDate[iso]=es;
+   var rites=ceremonies(iso),es=rites.concat(dayEvents(items,iso));byDate[iso]=es;
+   if(rites.length)c.classList.add(rites[0].muted?'minor-feast':'feast');
    if(es.length){var dots=add(c,'div',undefined,'dots');for(var j=0;j<Math.min(es.length,3);j++)add(dots,'span',undefined,'dot')}
    c.onclick=function(){var k=this.dataset.date;selectedDay=selectedDay===k?'':k;render()}
  }
@@ -3477,7 +4018,8 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
  if(selectedDay)button(ah,'All days','btn small',function(){selectedDay='';render()});
  else if(key!==today.slice(0,7))button(ah,'Today','btn small',function(){calendarMonth=parseDay(today.slice(0,7)+'-01');selectedDay=today;render()});
  if(habitState.hijri&&selectedDay)add(agenda,'div',hijriText(parseDay(selectedDay),true),'note');
- var available=statusMessage(agenda,d);
+ if(d.partial&&d.partial.length)add(agenda,'p','Unavailable · '+d.partial.join(', '),'note');
+ var available=d.state==='unconfigured'&&faithRows[pref.faith]?true:statusMessage(agenda,d);
  var scroll=add(agenda,'div',undefined,'agenda-scroll'),count=0;
  (selectedDay?[selectedDay]:Object.keys(byDate)).forEach(function(k){
    var es=byDate[k]||[];if(!es.length)return;count+=es.length;
@@ -3486,10 +4028,15 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
    add(datebutton,'small',k===today?'Today':String(es.length));
    es.forEach(function(e){
      var row=add(group,'div',undefined,'agenda-event'),start=new Date(e.start),end=e.end?new Date(e.end):null;
+     if(e.ceremony){
+       row.classList.add(e.muted?'other-rite':'main-rite');
+       add(row,'div',faithLabels[e.ceremony],'agenda-time');
+       add(row,'div',e.name,'agenda-name');return
+     }
      var time=e.all_day?'All day':(e.day<k?'00:00':localTime(start));
      var label=add(row,'div',time,'agenda-time');
-     if(e.microsoft)label.textContent='To Do';else if(e.task)add(label,'small','Trello');else if(!e.all_day&&end)add(label,'small',dateKey(end)>k?'24:00':localTime(end));
-     add(row,'div',e.name,'agenda-name');row.classList.toggle('is-finished',isComplete(e.microsoft?'ms':e.task?'trello':'schedule',e,k))
+     if(e.google)label.textContent='Google';else if(e.microsoft)label.textContent='To Do';else if(e.task)add(label,'small','Trello');else if(!e.all_day&&end)add(label,'small',dateKey(end)>k?'24:00':localTime(end));
+     add(row,'div',e.name,'agenda-name');row.classList.toggle('is-finished',isComplete(e.google?'google':e.microsoft?'ms':e.task?'trello':'schedule',e,k))
    })
  });
  if(!count&&available)add(scroll,'p',selectedDay?'No events on this day.':'No events this month.','empty');
@@ -3645,7 +4192,7 @@ function renderCSV(box){
  add(box,'p','UTF-8 CSV · Use the header date,status. Enter dates as YYYY-MM-DD and mark each day blue (avoided) or red (did it). Other dates stay untouched.','note');
  scan()
 }
-function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div',undefined,'ring-graphic');svg.innerHTML='<svg class="progress-svg" viewBox="6 6 108 108"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="21" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';var words=add(unit,'div',undefined,'ring-words');add(words,'div',i?'Month':'Day','ring-name');var leftText=add(words,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=tapRow(right,'list-item','schedule',e,dateKey(new Date()));var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,null,'home-weather');renderWeather(w);updateProgress();}
+function renderHome(){var grid=add(content,'div',undefined,'home-grid');var left=card(grid,null,'home-progress');var rings=add(left,'div',undefined,'rings');['day','month'].forEach(function(id,i){var unit=add(rings,'div',undefined,'ring-unit');var svg=add(unit,'div',undefined,'ring-graphic');svg.innerHTML='<svg class="progress-svg" viewBox="6 6 108 108"><circle cx="60" cy="60" r="48" fill="none" stroke="#434953" stroke-width="9"/><circle id="'+id+'Arc" cx="60" cy="60" r="48" fill="none" stroke="'+(i?'#82e4b3':'#9bc3ff')+'" stroke-width="9" stroke-linecap="round" transform="rotate(-90 60 60)"/><text id="'+id+'Pct" x="60" y="60" fill="#ffffff" text-anchor="middle" font-size="21" font-weight="700">—</text><text x="60" y="77" fill="#c0c8d4" text-anchor="middle" font-size="11">elapsed</text></svg>';var words=add(unit,'div',undefined,'ring-words');add(words,'div',i?'Month':'Day','ring-name');var leftText=add(words,'div','—','ring-caption');leftText.id=id+'Left';});var year=add(left,'div',undefined,'year-progress');year.innerHTML='<div class="year-labels"><span id="yearPct"></span><span id="yearLeft"></span></div><div class="year-track"><div id="yearFill" class="year-fill"></div><div id="yearCheck" class="year-check"></div></div><div class="year-ends"><span>1 Jan</span><span id="yearEnd"></span></div>';var mini=card(grid,null,'home-mini');renderMini(mini);var right=card(grid,'Today’s schedule','home-schedule');var cd=data.calendar||{state:'loading'};if(statusMessage(right,cd)){if(cd.partial&&cd.partial.length)add(right,'div','Unavailable · '+cd.partial.join(', '),'note');var events=todayEntries(cd);if(!events.length)add(right,'p','No events today.','empty');events.forEach(function(e,i){var row=tapRow(right,'list-item','schedule',e,dateKey(new Date()));var time=add(row,'div',e.all_day?'All day':localTime(new Date(e.start)),'schedule-time');if(!e.all_day&&e.end)add(time,'small',localTime(new Date(e.end)));var name=add(row,'div',e.name,'schedule-name');name.style.borderLeftColor=eventColor(e,i)[0]});}var tasks=card(grid,'Today’s tasks','home-tasks');renderTasks(tasks);var w=card(grid,null,'home-weather');renderWeather(w);updateProgress();}
 function dateKey(d){return d.getFullYear()+'-'+('0'+(d.getMonth()+1)).slice(-2)+'-'+('0'+d.getDate()).slice(-2)}
 function localTime(d){return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)}
 function upcoming(items){var now=Date.now();return items.filter(function(e){if(e.all_day)return e.day>=dateKey(new Date());if(!e.start)return true;var finish=new Date(e.end||e.start).getTime();return isNaN(finish)||finish>=now})}
@@ -3823,7 +4370,7 @@ function gitSettings(pane){
  var check=button(header,'Check for updates now','btn primary',function(){request(dirty?'savecheck':'check')});
  var releases=add(wrap,'div',undefined,'release-pair');
  var dash=add(releases,'div',undefined,'release-line'), dashText=add(dash,'div');
- add(dashText,'strong','Dashboard · v14');
+ add(dashText,'strong','Dashboard · v14.1');
  var status=add(dashText,'div','','gh-status');status.setAttribute('role','status');
  var install=button(dash,'Review','btn',function(){
    if(install.textContent==='Confirm install')request('install');else{install.textContent='Confirm install';status.textContent='Install '+stage.label+'? This file will run with Termux permissions.'}
@@ -4005,7 +4552,7 @@ function showGate(){
  function paint(){
    title.textContent=pinSet?'Enter PIN':first?'Confirm PIN':'Create PIN';
    clear(dots);
-   for(var i=0;i<Math.max(6,digits.length);i++)add(dots,'i',undefined,i<digits.length?'filled':'');
+   for(var i=0;i<Math.max(pinSet&&pref.autoPIN==='on'?pinLength:0,6,digits.length);i++)add(dots,'i',undefined,i<digits.length?'filled':'');
    dots.setAttribute('aria-label',digits.length+' digits entered');
    note.textContent=message||(first?'Enter the same PIN again.':pinSet?'Enter your settings PIN to continue.':'Choose a PIN with 6 to 12 digits.');
    note.className='pin-note'+(message?' pin-error':'');
@@ -4023,12 +4570,16 @@ function showGate(){
      if(!pinSet&&first!==digits){message='PINs differ. Repeat the first PIN or go back.';digits='';paint();return}
      sending=true;paint();
      saveJson('/api/settings/'+(pinSet?'unlock':'set-pin'),pinSet?{pin:digits}:{new_pin:digits},function(r){
+       if(r.ok)pinLength=digits.length;
        digits='';sending=false;
        if(!document.body.contains(root)){if(r.token)saveJson('/api/settings/lock',{token:r.token},function(){});return}
        if(r.ok){first='';pinSet=true;opened(r);return}
        message=r.error||'Try again.';paint()
      });return
-   }else if(digits.length<12&&/^[0-9]$/.test(k))digits+=k;
+   }else if(digits.length<12&&/^[0-9]$/.test(k)){
+     digits+=k;
+     if(pinSet&&pref.autoPIN==='on'&&pinLength>=6&&digits.length===pinLength){key('Enter');return}
+   }
    paint()
  }
  ['1','2','3','4','5','6','7','8','9','Clear','0','Backspace'].forEach(function(k){
@@ -4102,16 +4653,18 @@ function renderSettings(){
  
  var integrations=pane('Connections','Only fill in the values you want to change. Saved credentials stay hidden.');
  var pinCard=pane('PIN','Settings also lock when you leave. A new timeout applies the next time you unlock.');
+ option(pinCard,'Auto-submit PIN','autoPIN',[['on','On'],['off','Off']]);
+ add(pinCard,'p','Automatically check the PIN after the last digit. The PIN length is learned on the first successful unlock.','note');
  option(pinCard,'Lock after','lockAfter',[['60','1 min'],['120','2 min'],['300','5 min']]);
  sub(pinCard,'Change PIN');
- var updatesPane=pane('Updates','Fire Dashboard v14 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
+ var updatesPane=pane('Updates','Fire Dashboard v14.1 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  faithSettings(pane('Faith','Choose the tradition and daily practices you want to see.'));
- completionSettings(integrations);
+ connections141(integrations);completionSettings(integrations);
  var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
   todoSetup(integrations);
- var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Google Calendar secret iCal URL','password','cfgCalendar','Leave blank to keep current value'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,calendar:document.getElementById('cfgCalendar').value,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true); document.getElementById('cfgCalendar').value=''; document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
-  field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
+ var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true);  document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
+  field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){pinLength=n1.length;lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
 }
  function render(){handlePin=null;document.body.classList.toggle('pin-active',tab==='Settings'&&!settingsUnlocked);if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Faith')renderFaith(false); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
  function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
@@ -4119,7 +4672,7 @@ function renderSettings(){
  var previous='',manualBusy=false;
  window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
  document.addEventListener('visibilitychange',function(){if(!document.hidden)sync(false)});
- function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===423){location.replace('/');return} if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
+ function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===423){location.replace('/');return} if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set;pinLength=payload.meta.pin_length||0; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
  var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;if(tab==='Faith'){clear(content);renderFaith(true)}manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
 })();</script></body></html>'''
 
@@ -4169,6 +4722,25 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif sleeping.is_set() and self.path!='/api/update/health':
             self._send_json({'sleeping':True},423)
+        elif self.path.startswith(('/google/start?','/google/callback?')):
+            try:
+                target=google_login(self.path)
+                if target:
+                    self.send_response(302)
+                    self.send_header('Location',target)
+                    self.send_header('Referrer-Policy','no-referrer')
+                    self.send_header('Cache-Control','no-store')
+                    self.end_headers()
+                    return
+                msg=b'Google Tasks connected. You can close this page and return to the dashboard.'
+            except Exception:
+                msg=b'Google sign-in did not finish. Unlock Settings and prepare a new sign-in link.'
+            self.send_response(200)
+            self.send_header('Content-Type','text/plain')
+            self.send_header('Referrer-Policy','no-referrer')
+            self.send_header('Content-Length',str(len(msg)))
+            self.send_header('Cache-Control','no-store')
+            self.end_headers();self.wfile.write(msg)
         elif self.path.startswith('/api/month?month='):
             raw = self.path.split('=',1)[1]
             if not re.fullmatch(r'\d{4}-\d{2}', raw):
@@ -4178,14 +4750,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not 1900 <= month.year <= 2100: raise ValueError()
             except ValueError:
                 self._send_json({'state':'error'},400); return
-            url = config.get('calendar','')
-            key = hashlib.sha256(url.encode()).hexdigest() + ':' + raw
+            with lock:rows=calendars()
+            key = hashlib.sha256(json.dumps(rows,sort_keys=True).encode()).hexdigest() + ':' + raw
             try:
-                result = calendar_data(month, url)
+                result = calendar_data(month, rows)
                 if result.get('state') == 'ok':
                     result['updated'] = dt.datetime.now().astimezone().strftime('%d %b %H:%M')
                     with lock:
-                        if config.get('calendar','') == url:
+                        if calendars()==rows:
                             month_cache.pop(key,None)
                             month_cache[key] = result
                             while len(month_cache)>12: month_cache.pop(next(iter(month_cache)))
@@ -4206,6 +4778,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith('/api/state'):
             force = 'refresh=1' in self.path.split('?', 1)[-1].split('&')
             workers = []
+            if google_account and (force or time.monotonic()-google_last>=300):
+                worker=threading.Thread(target=google_sync,args=(force,),daemon=True)
+                worker.start();workers.append(worker)
             if ms_account.get('refresh') and (force or time.monotonic()-ms_last>=180):
                 worker = threading.Thread(target=ms_sync,args=(force,),daemon=True)
                 worker.start()
@@ -4223,8 +4798,9 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(.1)
             with lock:
                 state = {n: results.get(n, dict(cache[n], state='stale') if n in cache else {'state': 'loading'}) for n in sources}
+                state['google']=google_view
                 state['todo']=dict(ms_view,sync_done=bool(config.get('sync_done')))
-                meta = {'pin_set': pin_configured(config), 'habits': json.loads(json.dumps(habits)), 'refresh_pending': bool(busy)}
+                meta = {'pin_set': pin_configured(config), 'pin_length':config.get('pin_length',0), 'habits': json.loads(json.dumps(habits)), 'refresh_pending': bool(busy)}
             self._send_json({'data': state, 'meta': meta})
         else:
             self.send_error(404)
@@ -4249,6 +4825,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({'ok':False,'error':'Invalid request'},400); return
         if sleeping.is_set() and self.path!='/api/bedtime':
             self._send_json({'sleeping':True},423)
+            return
+        if self.path in ('/api/google','/api/search-place','/api/jewish-year'):
+            if self.path!='/api/jewish-year' and not valid_session(str(payload.get('token',''))):
+                self._send_json(dict(ok=False,error='Unlock Settings again.'),403);return
+            try:
+                result={'/api/google':google_settings,'/api/search-place':search_places,'/api/jewish-year':jewish_year}[self.path](payload)
+                self._send_json(result)
+            except Exception:
+                self._send_json(dict(ok=False,error='Check the client ID and secret.' if self.path=='/api/google' else 'Unable to load this data.'),400)
             return
         if self.path=='/api/faith':
             try:self._send_json(faith_data(payload))
@@ -4336,12 +4921,19 @@ class Handler(BaseHTTPRequestHandler):
                 if len(failed_attempts)>=5:
                     status=429; response={'ok':False,'error':'Too many attempts. Wait 5 minutes.'}
                 elif verify_pin(config,str(payload.get('pin',''))):
+                    if config.get('pin_length')!=len(str(payload['pin'])):
+                        config['pin_length']=len(str(payload['pin']))
+                        save_json(CONFIG,config)
                     failed_attempts.clear(); response={'ok':True,'token':new_session()}
                 else:
                     failed_attempts.append(now); status=403; response={'ok':False,'error':'Wrong PIN'}
             elif self.path == '/api/settings/lock':
                 sessions.pop(token,None); response={'ok':True}
             elif not valid_session(token): status=403
+            elif self.path == '/api/calendars':
+                try:response=calendar_control(payload)
+                except ValueError as err:status=400;response=dict(ok=False,error=str(err))
+                except OSError:status=500;response=dict(ok=False,error='Could not save calendars.')
             elif self.path == '/api/tracker/csv':
                 try:
                     response=csv_action(payload)
