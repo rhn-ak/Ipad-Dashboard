@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v13. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v14. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -37,7 +37,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = 13
+DASHBOARD_VERSION = 14
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = Path('/sdcard/Download')
 ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
@@ -81,7 +81,8 @@ def update_status():
         status = {'state': 'interrupted', 'message': 'The previous update did not report completion. Check the running version before retrying.'}
     return {'version': DASHBOARD_VERSION, 'candidate': candidate, 'downloads_access': readable,
             'stable_install': Path(__file__).resolve() == ACTIVE_SCRIPT.resolve(),
-            'result': status, 'build':GH_HASH, 'remote':bool(gh.get('pending'))}
+            'result': status, 'build':GH_HASH, 'remote':bool(gh.get('pending')),
+            'panel_build':(gh.get('panel') or {}).get('build',0)}
 
 
 def _write_private(path, content):
@@ -481,7 +482,7 @@ def csv_action(payload):
 def fetch(url):
     if sleeping.is_set():
         raise OSError('Bedtime mode')
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/13.0'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/14.0'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -1206,7 +1207,7 @@ GH_DEFAULT = dict(repo='rhn-ak/Ipad-Dashboard',branch='',path='',mode='notify',m
 gh = dict(GH_DEFAULT, **read_json(GH_FILE))
 if not gh.get('repo'):
     gh=GH_DEFAULT.copy()
-elif 'channel' not in read_json(GH_FILE):
+elif GH_FILE.exists() and 'channel' not in read_json(GH_FILE):
     # Upgrade an existing V12 dual-source configuration without enabling new permissions.
     gh.update(channel='both',pending=None,checked=0,seen={})
 
@@ -1231,16 +1232,22 @@ def gh_request(endpoint, raw=False):
     if sleeping.is_set():
         raise ValueError('Paused during bedtime.')
     req=Request('https://api.github.com/repos/'+endpoint,headers={
-        'Accept':'application/octet-stream' if raw=='asset' else
+        'Accept':'application/octet-stream' if raw in ('asset','apk_asset') else
                  'application/vnd.github.raw+json' if raw else 'application/vnd.github+json',
-        'User-Agent':'FireDashboard/13'})
+        'User-Agent':'FireDashboard/14'})
     # Keep credentials out of URLs, redirected asset requests and all status responses.
     if gh.get('credential') and endpoint.split('/')[:2]==gh['repo'].split('/'):
         req.add_unredirected_header('Authorization','Bearer '+gh['credential'])
     with build_opener(GitRedirect).open(req,timeout=12) as res:
-        body=res.read(UPDATE_LIMIT+1)
-        if len(body)>UPDATE_LIMIT:
-            raise ValueError('GitHub returned a file larger than 4 MB.')
+        limit=PANEL_MAX if raw in ('apk_asset','apk_raw') else UPDATE_LIMIT
+        body=bytearray()
+        while len(body)<=limit:
+            if sleeping.is_set():raise ValueError('Paused during bedtime.')
+            block=res.read(min(131072,limit+1-len(body)))
+            if not block:break
+            body.extend(block)
+        if len(body)>limit:raise ValueError('GitHub file exceeds '+str(limit//1048576)+' MB.')
+        body=bytes(body)
     return body if raw else json.loads(body)
 
 
@@ -1273,10 +1280,11 @@ def gh_config(p):
         for name in ('repository_id','credential','attempted'):
             if name in gh:c[name]=gh[name]
         if all(c[k]==gh.get(k) for k in ('branch','path','channel')) and not supplied and not p.get('forget'):
-            for name in ('seen','checked','pending','message','resolved'):
+            for name in ('seen','checked','pending','message','resolved','panel','panel_message'):
                 if name in gh:c[name]=gh[name]
     if p.get('forget') is True:c.pop('credential',None)
     elif supplied:c['credential']=supplied
+    if mode=='off':c.update(panel=None,panel_message='')
     if mode=='off' and c.get('pending'):
         c.update(pending=None,seen={})
     return c
@@ -1296,6 +1304,179 @@ def gh_path(repo,ref,configured):
     return gh_filename(entries)
 
 
+# APK discovery is independent of the Python update worker. Nothing here executes an APK.
+import zipfile
+import struct
+PANEL_MAX=32*1024*1024
+PANEL_STAGE=ROOT/'panel_candidate.apk'
+PANEL_FILE=re.compile(r'Fire[_-]?Panel(?:[_. -]?v?([0-9]{1,6}(?:\.[0-9]{1,6}){0,3}))?\.apk', re.I)
+PANEL_TICKETS={}
+# One-time transfer for older viewers which do not have a native verifier.
+PANEL_BOOTSTRAP={'af4277a80bbc7cbc09c5d9176849b1510b1e826ec38b24e2f21ca84389497ec4','fa58ed660daf0c773657f3ec5afb52c8deeb2dc013a136ffd80947c45bcaa66e'}
+
+
+def panel_manifest(body):
+    """Read the typed package and versions from the binary Android manifest, never the filename."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            if len(archive.namelist())>30000 or archive.namelist().count('AndroidManifest.xml')!=1:raise ValueError()
+            with archive.open('AndroidManifest.xml') as stream:data=stream.read(1024*1024+1)
+        if len(data)>1024*1024:raise ValueError()
+        def u16(i):return struct.unpack_from('<H',data,i)[0]
+        def u32(i):return struct.unpack_from('<I',data,i)[0]
+        if u16(0)!=3 or u32(4)!=len(data):raise ValueError()
+        pos=u16(2)
+        names=None
+        while pos+8<=len(data):
+            typ,head,size=struct.unpack_from('<HHI',data,pos)
+            if head<8 or size<head or pos+size>len(data):raise ValueError()
+            if typ==1:
+                base=pos+u32(pos+20)
+                offsets=pos+head
+                count=u32(pos+8)
+                utf8=u32(pos+16)&256
+                def names(index):
+                    if index>=count:raise ValueError()
+                    k=base+u32(offsets+index*4)
+                    if utf8:
+                        k+=2 if data[k]&128 else 1
+                        n=data[k];k+=1
+                        if n&128:n=((n&127)<<8)+data[k];k+=1
+                        return data[k:k+n].decode('utf8')
+                    n=u16(k);k+=2
+                    if n&32768:n=((n&32767)<<16)+u16(k);k+=2
+                    return data[k:k+2*n].decode('utf-16le')
+            elif typ==258 and names:
+                ext=pos+head
+                if names(u32(ext+4))!='manifest':raise ValueError()
+                fields={}
+                stride=u16(ext+10)
+                if stride<20 or u16(ext+12)>256:raise ValueError()
+                for j in range(u16(ext+12)):
+                    a=ext+u16(ext+8)+j*stride
+                    if a+20>pos+size:raise ValueError()
+                    key=names(u32(a+4));value=u32(a+16)
+                    if key in ('package','versionName','versionCode','versionCodeMajor'):
+                        if key in fields:raise ValueError()
+                        fields[key]=names(value) if data[a+15]==3 else value
+                code=fields['versionCode']
+                version=fields['versionName']
+                if fields['package']!='local.fire.panel' or not isinstance(code,int) or not 0<code<2**31 or fields.get('versionCodeMajor',0):raise ValueError()
+                if not re.fullmatch(r'[0-9][0-9A-Za-z._+-]{0,39}',version):raise ValueError()
+                return code,version
+            pos+=size
+    except Exception:pass
+    raise ValueError('Invalid APK or wrong package. Upload a signed Fire Panel build.')
+
+
+def panel_file(entries):
+    def rank(a):
+        version=PANEL_FILE.fullmatch(a['name'])[1]
+        if not version:return (1000001,)
+        # The V13 and V14 files used the dashboard numbering. V2 supersedes both.
+        return (1,int(version)) if version in ('13','14') else tuple(map(int,version.split('.')))
+    files=[a for a in entries if a.get('type','file')=='file' and PANEL_FILE.fullmatch(a.get('name',''))]
+    return max(files,key=rank,default=None)
+
+
+def panel_sources(c,rel,branch):
+    repo=c['repo']
+    def asset(release):
+        if release and not release.get('draft') and not release.get('prerelease'):
+            return panel_file(release.get('assets',[]))
+    a=asset(rel)
+    if rel and not a:
+        # A dashboard-only release must not hide the last app release.
+        for older in gh_request(repo+'/releases?per_page=20'):
+            a=asset(older)
+            if a:rel=older;break
+    if a:
+        ident=str(int(a['id']))
+        yield 'asset-'+ident,'Release '+str(rel['tag_name'])[:65],repo+'/releases/assets/'+ident,'apk_asset',a
+    if c['channel']!='both':return
+    try:
+        file=panel_file(gh_request(repo+'/contents?'+urlencode({'ref':branch})))
+        if not file:return
+        rows=gh_request(repo+'/commits?'+urlencode({'sha':branch,'path':file['name'],'per_page':1}))
+        if not rows:return
+        sha=rows[0]['sha']
+        if not re.fullmatch(r'[0-9a-f]{40}',sha):raise ValueError('Invalid app commit.')
+        yield sha,'Commit '+sha[:8],repo+'/contents/'+quote(file['name'],safe='')+'?ref='+sha,'apk_raw',file
+    except HTTPError as err:
+        if err.code not in (404,409):raise
+
+
+def panel_scan(c,rel,branch):
+    cached=c.get('panel') or {}
+    choice=None
+    problem=''
+    state=hashlib.sha256(PANEL_STAGE.read_bytes()).hexdigest() if cached and PANEL_STAGE.is_file() else ''
+    try:
+        for key,label,url,kind,asset in panel_sources(c,rel,branch):
+            if sleeping.is_set():return
+            try:
+                if cached.get('key')==key and state and cached.get('id')==state:
+                    info=cached
+                    data=None
+                else:
+                    if int(asset.get('size',0))>PANEL_MAX:raise ValueError('APK exceeds 32 MB.')
+                    data=gh_request(url,kind)
+                    if not 0<len(data)<=PANEL_MAX:raise ValueError('Invalid APK size.')
+                    digest=hashlib.sha256(data).hexdigest()
+                    if asset.get('digest') and asset['digest']!='sha256:'+digest:raise ValueError('APK checksum mismatch.')
+                    code,version=panel_manifest(data)
+                    info=dict(key=key,label=label,name=asset['name'],id=digest,build=code,version=version,size=len(data))
+                if not choice or info['build']>choice[0]['build']:choice=info,data
+            except ValueError as e:problem=str(e)[:110]
+            except Exception:problem='Unable to retrieve the APK. Check GitHub access.'
+    except Exception:problem='Could not check all Fire Panel sources. Try again.'
+    if sleeping.is_set():return
+    if choice:
+        item,data=choice
+        if data is not None:_write_private(PANEL_STAGE,data)
+        c['panel']=item
+    else:c['panel']=None
+    c['panel_message']=problem or ('' if choice else 'No Fire Panel APK found.')
+
+
+def panel_grant(payload):
+    """Caller holds the settings and GitHub locks. Never accept network URLs or local paths."""
+    p=gh.get('panel') or {}
+    if GH_BUSY or update_started or not p or p['id']!=payload.get('id'):
+        raise ValueError('Check GitHub again before updating Fire Panel.')
+    if gh['channel']=='releases' and not p['key'].startswith('asset-'):
+        raise ValueError('Commit updates are off. Check again.')
+    if payload['action']=='panel_save':
+        if p['id'] not in PANEL_BOOTSTRAP:
+            raise ValueError('Install the supplied Fire Panel V2 build first for native signature checks.')
+        data=PANEL_STAGE.read_bytes()
+        if hashlib.sha256(data).hexdigest()!=p['id']:raise ValueError('APK changed. Check GitHub again.')
+        file=DOWNLOADS/('FirePanel_V2.apk' if p['build']==15 else 'FirePanel_V14.apk')
+        try:
+            if file.exists():
+                if file.is_symlink() or file.stat().st_size!=len(data) or file.read_bytes()!=data:
+                    raise ValueError('Move the existing '+file.name+' from Downloads and try again.')
+            else:
+                with file.open('xb') as out:out.write(data)
+        except OSError:raise ValueError('Allow Termux storage access, then try again.')
+        return dict(ok=True,file=file.name)
+    ticket=os.urandom(32).hex()
+    PANEL_TICKETS.clear()
+    PANEL_TICKETS[ticket]=(time.monotonic()+60,p['id'],payload['token'])
+    return dict(ok=True,ticket=ticket)
+
+
+def panel_take(ticket):
+    with lock,GH_MUTEX:
+        grant=PANEL_TICKETS.pop(ticket,None)
+        if not grant or time.monotonic()>=grant[0] or not valid_session(grant[2]) or sleeping.is_set() or update_started:return
+        if (gh.get('panel') or {}).get('id')!=grant[1]:return
+        try:
+            with PANEL_STAGE.open('rb') as f:data=f.read(PANEL_MAX+1)
+        except OSError:return
+        if len(data)<=PANEL_MAX and hashlib.sha256(data).hexdigest()==grant[1]:return data
+
+
 def gh_sources(c):
     repo=c['repo']
     identity=gh_request(repo)
@@ -1310,6 +1491,7 @@ def gh_sources(c):
     except HTTPError as e:
         if e.code!=404: raise
         rel={}
+    c['_panel_source']=(rel,c['branch'] or identity.get('default_branch') or 'main')
     c['resolved']=''
     c.pop('branch_issue',None)
     if rel and not rel.get('draft') and not rel.get('prerelease'):
@@ -1353,7 +1535,10 @@ def gh_sources(c):
 
 def gh_snapshot():
     c=gh
+    panel=c.get('panel')
     return dict(ok=True,**{k:c[k] for k in GH_DEFAULT},busy=GH_BUSY,pending=c.get('pending'),
+                panel=dict(panel,bootstrap=panel['id'] in PANEL_BOOTSTRAP) if panel else None,
+                panel_message=c.get('panel_message',''),
                 message=c.get('message','Ready to check GitHub.'),has_token=bool(c.get('credential')),
                 resolved=c.get('resolved',''),next_check=dt.datetime.fromtimestamp(c['checked']+c['minutes']*60).strftime('%d %b, %H:%M') if c.get('checked') and c['mode']!='off' else '',
                 checked=dt.datetime.fromtimestamp(c['checked']).strftime('%d %b, %H:%M') if c.get('checked') else '')
@@ -1363,6 +1548,10 @@ def gh_scan(c):
     global gh,GH_BUSY
     try:
         sources=gh_sources(c)
+        panel_source=c.pop('_panel_source',None)
+        if panel_source:
+            try:panel_scan(c,*panel_source)
+            except Exception:c.update(panel=None,panel_message='Could not stage the APK. Check available storage.')
         choices=[]
         seen=dict(c.get('seen',{}))
         pending=c.get('pending') or {}
@@ -1413,7 +1602,7 @@ def gh_scan(c):
             reason=str(e)[:160]
         else: reason='Could not check GitHub. Check the connection and try again.'
         with GH_MUTEX:
-            gh=dict(gh,message=reason,checked=time.time(),pending=None,seen={})
+            gh=dict(gh,message=reason,checked=time.time(),pending=None,seen={},panel=None,panel_message='App check incomplete.')
             save_json(GH_FILE,gh)
     finally:
         with GH_MUTEX: GH_BUSY=False
@@ -1461,6 +1650,7 @@ def gh_control(payload):
             raise ValueError('Unlock settings first.')
         action=payload.get('action')
         if action=='get':return gh_snapshot()
+        if action in ('panel_save','panel_install'):return panel_grant(payload)
         if action=='install':return gh_apply(payload.get('id'))
         if GH_BUSY:raise ValueError('A GitHub check is already running.')
         if action in ('save','savecheck'):
@@ -2193,6 +2383,15 @@ body.compact-agenda .agenda-card{margin-bottom:6px}
 #updateResult:empty{display:none}
 @media(max-width:980px){.gh-options .segments[aria-label="Check every"]{grid-template-columns:repeat(3,1fr)}.gh-options .segments button{min-width:60px}}
 @media(max-width:620px){.update-tabs .segments button{padding:6px 4px}.gh-options .option button{font-size:13px;padding:7px 6px}.repo-line button{width:100%}}
+.github .release-pair{margin:16px 0 8px;background:#141a24;border:1px solid #303b4d;border-radius:16px;overflow:hidden}
+.github .release-line{padding:13px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.github .release-line+.release-line{border-top:1px solid #303b4d}
+.github .release-line>div:first-child{flex:1;min-width:min(175px,100%)}
+.github .release-line strong{font-weight:600;font-size:16px;letter-spacing:.1px;color:#e9eef8}
+.github .release-line .gh-status,.github .panel-status{font-size:14px;color:#afc1dc;line-height:1.4;overflow-wrap:anywhere;padding:0;margin:4px 0 0}
+.github .release-line button{font-size:14px;font-weight:600;min-height:43px;white-space:normal}
+.panel-buttons{display:flex;gap:6px;flex-wrap:wrap}
+.release-line button[hidden]{display:none!important}
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg></button><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><button class="btn small" id="refreshBtn"><span class="refresh-icon" aria-hidden="true">↻</span><span id="refreshLabel" aria-live="polite">Refresh</span></button></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
 <h2 id="bedTitle">Ready for sleep?</h2>
 <p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
@@ -3041,7 +3240,8 @@ function updateRequest(cb){
 function paintUpdate(){
  var s=updateState||{}, c=s.candidate, result=s.result||{};
  var badge=document.getElementById('updateBadge');
- badge.hidden=!c&&!s.remote&&!updateBusy;badge.textContent=updateBusy?'Updating…':(c?'↑ Update v'+c.version:s.remote?'↑ GitHub':'');
+ var installed=installedPanel(), appReady=s.panel_build>(installed||14);
+ badge.hidden=!c&&!s.remote&&!appReady&&!updateBusy;badge.textContent=updateBusy?'Updating…':(c?'↑ Update v'+c.version:s.remote?'↑ GitHub':appReady?'↑ Fire Panel':'');
  badge.disabled=updateBusy;
  var current=document.getElementById('updateCurrent');if(!current)return;
  current.textContent=s.version?'Version '+s.version:'Checking…';
@@ -3062,6 +3262,10 @@ function paintUpdate(){
  install.textContent=updateConfirm?'Confirm installation':(c?'Install v'+c.version:'Install update');
  cancel.hidden=!updateConfirm||updateBusy;
  check.disabled=updateChecking||updateBusy;check.textContent=updateChecking?'Checking…':'Check Downloads';
+}
+function installedPanel(){
+ try{if(window.FirePanel&&window.FirePanel.panelBuild)return Number(window.FirePanel.panelBuild())||0}catch(e){}
+ return 0
 }
 var runningBuild='';
 function checkUpdate(){
@@ -3153,7 +3357,7 @@ function showFire(pane){
          var row=add(states,'div',undefined,'ota-row');add(row,'b',t);
          add(row,'span',values[i]||'Unknown',/^(Disabled|Local filter active)/.test(values[i])?'filtered':'')
        })
-     }else add(states,'span','Install Fire Panel v13 to see individual package states.','note')
+     }else add(states,'span','Install Fire Panel V2 to see individual package states.','note')
    }
    window.displayGuard=refresh;refresh();
    button(controls,'Refresh status','btn small',refresh);
@@ -3179,11 +3383,58 @@ function gitSettings(pane){
  var header=add(wrap,'div',undefined,'repo-line');
  var left=add(header,'div'),name=add(left,'b','GitHub'),stamp=add(left,'small','Loading…');
  var check=button(header,'Check for updates now','btn primary',function(){request(dirty?'savecheck':'check')});
- var status=add(wrap,'div','','gh-status');status.setAttribute('role','status');
- var install=button(wrap,'Review','btn',function(){
+ var releases=add(wrap,'div',undefined,'release-pair');
+ var dash=add(releases,'div',undefined,'release-line'), dashText=add(dash,'div');
+ add(dashText,'strong','Dashboard · v14');
+ var status=add(dashText,'div','','gh-status');status.setAttribute('role','status');
+ var install=button(dash,'Review','btn',function(){
    if(install.textContent==='Confirm install')request('install');else{install.textContent='Confirm install';status.textContent='Install '+stage.label+'? This file will run with Termux permissions.'}
  });
  var mode='notify',channel='releases',minutes=720,stage=null,token=settingsToken,dirty=false,timer,loaded=false;
+ var panel=null,panelIssue='',appRunning=false,appMessage='',build=installedPanel();
+ var nativeInstall=!!(build&&panelBridge&&panelBridge.installPanel);
+ var app=add(releases,'div',undefined,'release-line');
+ var appText=add(app,'div'),appTitle=add(appText,'strong','Fire Panel');
+ var info=add(appText,'div','','panel-status');info.setAttribute('role','status');
+ var actions=add(app,'div',undefined,'panel-buttons');
+ var appButton=button(actions,'Update app','btn primary',function(){appAction(nativeInstall?'panel_install':'panel_save')});
+ var fallback=button(actions,'Save to Downloads','btn',function(){appAction('panel_save')});
+ function showPanel(waiting){
+   var label=build?' · v'+panelBridge.panelVersion():'';
+   appTitle.textContent='Fire Panel'+label;
+   var ready=panel&&(!build?panel.build>=14:panel.build>build);
+   var enabled=ready&&!dirty&&(nativeInstall||panel.bootstrap);
+   appButton.hidden=!enabled;appButton.disabled=waiting||updateBusy;
+   fallback.hidden=!enabled||!nativeInstall||!panel.bootstrap;
+   fallback.disabled=appButton.disabled;
+   appButton.textContent=appRunning?'Preparing…':nativeInstall?'Update app':'Save to Downloads';
+   var note=panelIssue||'Check GitHub to find an app update.';
+   if(panel){
+     var size=(panel.size/1048576).toFixed(1)+' MB';
+     note=ready?'v'+panel.version+' · '+panel.label+' · '+size:'Up to date · build '+build;
+     if(!build&&panel.build<14)note='Earlier build on GitHub. Upload FirePanel_V2.apk to enable app updates.';
+     if(ready&&!nativeInstall)note+=panel.bootstrap?' · Open the saved APK once to enable in-app updates.':' · Install Fire Panel V2 first.';
+     if(panelIssue)note+=' · '+panelIssue
+   }
+   info.textContent=dirty?'Save and check the new source.':appMessage||(waiting?'Checking…':note);
+ }
+ function appAction(action){
+   if(!panel||dirty||appRunning||token!==settingsToken||!settingsUnlocked)return;
+   var id=panel.id;
+   appRunning=true;appMessage=action==='panel_save'?'Saving to Downloads…':'Preparing the installer…';enable(false);
+   saveJson('/api/github',{token:token,action:action,id:id},function(r){
+     appRunning=false;
+     if(token!==settingsToken||!document.body.contains(wrap))return;
+     if(!r.ok)appMessage=r.error||'Could not prepare the APK. Try again.';
+     else if(r.file)appMessage='Saved · Open '+r.file+' in Downloads and confirm Update.';
+     else{
+       try{panelBridge.installPanel(r.ticket,id);appMessage='Confirm Update in Fire OS. If cancelled, tap Update app again.'}
+       catch(e){appMessage='Reopen Fire Panel to retry.'}
+     }
+     enable(false)
+   })
+ }
+
  var choices=add(wrap,'div',undefined,'gh-options');
  var confirm=add(wrap,'label',undefined,'trust');
  var trust=add(confirm,'input');trust.type='checkbox';
@@ -3200,24 +3451,26 @@ function gitSettings(pane){
  var forget=add(forgetLine,'input');forget.type='checkbox';
  add(forgetLine,'span','Remove saved token');
  var resolved=add(access,'p','','note');
+ add(access,'p','Attach FirePanel.apk or FirePanel_V2.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch.','note');
  add(access,'p','For private repositories, use a fine-grained token limited to this repository with Contents set to Read-only. It stays in private Termux storage.','note');
  var row=add(wrap,'div',undefined,'gh-end');
  var hint=add(row,'div',undefined,'note');
  var save=button(row,'Save settings','btn',function(){request('save')});
  function edit(){dirty=true;trust.checked=false;enable(false)}
  function enable(busy){
-   var waiting=busy||!loaded;
+   var waiting=busy||!loaded||appRunning;
+   showPanel(waiting);
    confirm.hidden=mode!=='auto';
    var confirmNeeded=mode==='auto'&&!trust.checked;
    save.disabled=waiting||confirmNeeded||!dirty;
    check.disabled=waiting||confirmNeeded||updateBusy;
    check.textContent=busy?'Checking…':dirty?'Save & check now':'Check for updates now';
-   install.hidden=!stage||dirty;install.disabled=busy||updateBusy;
+   install.hidden=!stage||dirty;install.disabled=waiting||updateBusy;
    install.textContent=stage?'Install v'+stage.version:'Install';
    fields.querySelectorAll('input').forEach(function(e){e.disabled=waiting});
    choices.querySelectorAll('button').forEach(function(e){e.disabled=waiting});
    trust.disabled=forget.disabled=waiting;
-   hint.textContent=dirty?'Unsaved changes':mode==='auto'?'Installs after Settings locks. Checks pause at bedtime.':mode==='notify'?'New updates need your confirmation.':'Use the button above to check manually.'
+   hint.textContent=dirty?'Unsaved changes':mode==='auto'?'Dashboard installs after Settings locks. Fire Panel needs your approval.':mode==='notify'?'New updates need your confirmation.':'Use the button above to check manually.'
  }
  trust.onchange=function(){enable(false)};
  repo.oninput=branch.oninput=path.oninput=edit;
@@ -3231,7 +3484,7 @@ function gitSettings(pane){
    mode=c.mode;minutes=c.minutes;channel=c.channel;clear(choices);
    function pick(title,opts,value,fn){var r=add(choices,'div',undefined,'option');add(r,'strong',title);segments(r,opts,value,fn,title)}
    pick('Track',[['releases','Releases only'],['both','Releases + commits']],channel,function(v){channel=v;edit()});
-   pick('Updates',[['off','Manual'],['notify','Notify'],['auto','Auto-install']],mode,function(m){mode=m;edit()});
+   pick('Dashboard',[['off','Manual'],['notify','Notify'],['auto','Auto-install']],mode,function(m){mode=m;edit()});
    pick('Check every',[['15','15 min'],['30','30 min'],['60','1 h'],['360','6 h'],['720','12 h'],['1440','24 h']],String(minutes),function(n){minutes=Number(n);dirty=true;enable(false)});
    trust.checked=c.mode==='auto';dirty=false;loaded=true
  }
@@ -3253,9 +3506,9 @@ function gitSettings(pane){
      if(!document.body.contains(wrap))return;
      if(!c.ok){status.textContent=c.error||'Could not check GitHub.';enable(false);return}
      if(action==='save'||action==='savecheck'||!loaded)draw(c);
-     stage=c.pending;
+     stage=c.pending;panel=c.panel;panelIssue=c.panel_message;appMessage='';
      resolved.textContent=c.resolved?'Following '+c.resolved:'Leave both fields blank to detect the default branch and dashboard file.';
-     status.textContent=c.busy?(c.channel==='releases'?'Checking published releases…':'Checking releases and dashboard commits…'):c.message;
+     status.textContent=c.busy?(c.channel==='releases'?'Checking published releases…':'Checking releases and commits…'):c.message;
      stamp.textContent=(c.checked?'Last check · '+c.checked:'No checks yet')+(c.next_check?'   /   Next · '+c.next_check:'');
      enable(c.busy);
      if(c.busy)timer=setTimeout(function(){if(document.body.contains(wrap)&&!dirty)request('get')},950);
@@ -3412,7 +3665,7 @@ function renderSettings(){
  var pinCard=pane('PIN','Settings also lock when you leave. A new timeout applies the next time you unlock.');
  option(pinCard,'Lock after','lockAfter',[['60','1 min'],['120','2 min'],['300','5 min']]);
  sub(pinCard,'Change PIN');
- var updatesPane=pane('Updates','Fire Dashboard v13 · GitHub updates affect only the dashboard.');renderUpdatePane(updatesPane);
+ var updatesPane=pane('Updates','Fire Dashboard v14 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
   todoSetup(integrations);
@@ -3449,6 +3702,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._check_host():
             self.send_error(403)
+            return
+        if self.path=='/api/panel/apk':
+            data=panel_take(self.headers.get('X-Fire-Ticket',''))
+            if not data:
+                self.send_error(403)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type','application/vnd.android.package-archive')
+            self.send_header('Content-Length',str(len(data)))
+            self.send_header('Cache-Control','no-store')
+            self.send_header('X-Content-Type-Options','nosniff')
+            self.end_headers()
+            self.wfile.write(data)
             return
         if self.path == '/':
             body = (SLEEP_HTML if sleeping.is_set() else HTML).encode()
