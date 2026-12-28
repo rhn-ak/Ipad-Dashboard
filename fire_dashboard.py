@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v14.1. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v14.3. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -37,7 +37,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = '14.1'
+DASHBOARD_VERSION = '14.3'
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = Path('/sdcard/Download')
 ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
@@ -578,7 +578,7 @@ def csv_action(payload):
 def fetch(url):
     if sleeping.is_set():
         raise OSError('Bedtime mode')
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/14.1'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/14.3'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -1700,7 +1700,7 @@ PANEL_STAGE=ROOT/'panel_candidate.apk'
 PANEL_FILE=re.compile(r'Fire[_-]?Panel(?:[_. -]?v?([0-9]{1,6}(?:\.[0-9]{1,6}){0,3}))?\.apk', re.I)
 PANEL_TICKETS={}
 # One-time transfer for older viewers which do not have a native verifier.
-PANEL_BOOTSTRAP={'af4277a80bbc7cbc09c5d9176849b1510b1e826ec38b24e2f21ca84389497ec4','fa58ed660daf0c773657f3ec5afb52c8deeb2dc013a136ffd80947c45bcaa66e'}
+PANEL_BOOTSTRAP={'ec1afcc760f2b0d0a64b0746a358469a6964ca26129c6dabea5a755b4e2f9d72','1389ff6a84e83d0eb1fe6ab36c7a92bc310f17fe856a8bfe330f26dc641ba7e2','af4277a80bbc7cbc09c5d9176849b1510b1e826ec38b24e2f21ca84389497ec4','fa58ed660daf0c773657f3ec5afb52c8deeb2dc013a136ffd80947c45bcaa66e'}
 
 
 def panel_manifest(body):
@@ -1839,7 +1839,7 @@ def panel_grant(payload):
             raise ValueError('Install the supplied Fire Panel V2 build first for native signature checks.')
         data=PANEL_STAGE.read_bytes()
         if hashlib.sha256(data).hexdigest()!=p['id']:raise ValueError('APK changed. Check GitHub again.')
-        file=DOWNLOADS/('FirePanel_V2.apk' if p['build']==15 else 'FirePanel_V14.apk')
+        file=DOWNLOADS/({17:'FirePanel_V2.2.apk',16:'FirePanel_V2.1.apk',15:'FirePanel_V2.apk',14:'FirePanel_V14.apk'}[p['build']])
         try:
             if file.exists():
                 if file.is_symlink() or file.stat().st_size!=len(data) or file.read_bytes()!=data:
@@ -2882,6 +2882,99 @@ button.holy-tag{cursor:pointer}.holy-tag.secondary{background:#1a1d22;border-col
 }
 .faith-view{grid-template-columns:minmax(0,1fr)}.faith-now strong{overflow-wrap:normal}
 
+.faith-week{grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}
+.faith-week button{display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:0}
+.faith-week button span:first-child{font-size:14px}.faith-week .faith-dots{gap:4px}.faith-week .faith-dots i{width:9px}
+.faith-week button[data-offset="0"]:not(.selected){border-color:#6186b3}
+.faith-week .feast:after,.faith-week .minor-feast:after{top:8px;left:9px}
+.setting-menu .locked-pane i{margin-left:auto;display:flex;color:#a6bdd5}
+.place-head,.notice-help{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.quick-place{margin:14px 0 8px}.place-head{font-size:15px;margin:0 0 10px}.place-head span{color:#b0c7e7;font-size:14px}
+.city-picker{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:9px}
+.city-picker select,.city-picker input{color-scheme:dark;background:#111927;color:#eaf3ff;min-width:0;border:1px solid #465c78;border-radius:11px;font:inherit;font-weight:600;font-size:17px;width:100%;padding:10px 12px;min-height:48px}
+.city-picker button{min-height:48px}.city-picker select option{background:#111927;color:#eff5ff}
+.world-search summary{font-size:14px;color:#abcfff;padding:13px 0;cursor:pointer;font-weight:600}
+.city-hint{color:#a5dfcc;font-size:13px;overflow-wrap:anywhere}.notice-help{margin:7px 0}.notice-help .note{flex:1;min-width:135px}
+.prayer-notice{position:fixed;z-index:5000;display:flex;align-items:center;justify-content:center;color:white;background:#17489b;isolation:isolate;overflow:auto;font-variant-numeric:tabular-nums}
+.notice-full{inset:0;top:0;left:0;right:0;bottom:0;background:radial-gradient(ellipse at 50% 102%,#327ade 0%,#205bbe 39%,#123e91 73%,#0e347a 100%);text-align:center}
+.notice-full:before,.notice-full:after{content:'';position:absolute;z-index:-1;left:50%;transform:translateX(-50%);width:141vw;height:73vh;top:78%;border:1px solid #a0c9ff42;border-radius:50%;pointer-events:none;background:#71b0ff0c}
+.notice-full:after{width:132vw;top:83%;background:#83beff10}
+.notice-inner{padding:26px 20px;display:flex;flex-direction:column;align-items:center;max-width:100%;max-height:100%;justify-content:center}
+.notice-intro,.notice-times,.notice-actions{display:flex;align-items:center;justify-content:center;gap:12px}
+.notice-intro{font-size:clamp(16px,2.2vw,26px);font-weight:600;color:#d9ebff;letter-spacing:.25px}
+.notice-intro svg{width:1.5em;height:1.5em;display:block}
+.notice-inner h2{font-size:clamp(44px,8.7vw,116px);line-height:1.05;letter-spacing:-.045em;margin:3vh 0 6vh;color:white;font-weight:700}
+.notice-times{gap:clamp(16px,4vw,68px)}.notice-times small,.notice-times b{display:block}
+.notice-times small{color:#d4e6ff;font-weight:500;font-size:clamp(15px,1.85vw,24px);margin-bottom:6px}
+.notice-times b{font-size:clamp(24px,4.2vw,61px);letter-spacing:-.035em;white-space:nowrap}
+.notice-times>span{color:#b4d4ff;font-size:clamp(24px,4vw,54px)}
+.notice-actions{margin-top:8vh;gap:14px}
+.notice-actions button{font:inherit;cursor:pointer;padding:13px 27px;font-size:clamp(16px,1.9vw,24px);font-weight:600;min-height:50px;border-radius:15px}
+.notice-close{background:#123d8f75;border:1px solid #cde1ff73;color:#fff}
+.notice-done{background:#f4f8ff;color:#153f8b;border:1px solid white}
+.notice-actions button:focus-visible{outline-offset:4px;outline:2px solid #fff}
+.notice-popup{right:14px;top:72px;width:min(354px,calc(100vw - 28px));background:linear-gradient(140deg,#1a3459,#19273c 80%);border:1px solid #527caf;border-radius:20px;box-shadow:0 15px 40px #0007}
+.notice-popup .notice-inner{width:100%;padding:17px 19px;text-align:left;align-items:stretch}
+.notice-popup .notice-intro{justify-content:flex-start;font-size:14px;gap:8px;color:#b2d4fa}
+.notice-popup h2{font-size:28px;margin:10px 0 15px;letter-spacing:-.03em}
+.notice-popup .notice-times{gap:9px;justify-content:space-between}.notice-popup .notice-times div:last-child{text-align:right}
+.notice-popup .notice-times small{font-size:13px;margin-bottom:4px}.notice-popup .notice-times b{font-size:20px}.notice-popup .notice-times span{font-size:21px}
+.notice-popup .notice-actions{gap:9px;margin-top:18px}.notice-popup button{font-size:15px;padding:8px;flex:1;min-height:44px;border-radius:11px}
+@media(max-width:850px){
+ .faith-week button span:first-child{font-size:12px}.faith-week .faith-dots i{width:6px}.setting-menu .locked-pane i{margin-left:1px}
+ .city-picker select,.city-picker input{font-size:16px}.city-picker button{font-size:14px;padding:6px 10px}
+ .faith-week .feast:after,.faith-week .minor-feast:after{top:5px;left:5px}
+}
+@media(max-width:540px){
+ .faith-week{gap:2px}.faith-week button span:first-child{font-size:11px}.faith-week .faith-dots{gap:2px}.faith-week .faith-dots i{width:4px}
+ .notice-actions button{padding:10px 15px}.notice-full .notice-times{gap:10px}.notice-full .notice-times b{font-size:21px}
+ .setting-menu .locked-pane i{display:none}
+}
+.setting-menu .locked-pane{gap:7px;padding-left:8px;padding-right:8px}
+.setting-menu .locked-pane i{flex:none}
+@media(max-width:1024px){.setting-menu .locked-pane{font-size:14px;gap:6px;padding-left:6px;padding-right:5px}}
+@media(max-width:760px){.setting-menu .locked-pane{font-size:13px;gap:3px;padding:8px 3px}.setting-menu .locked-pane i{margin:0}}
+@media(max-width:580px){.setting-menu .locked-pane i{display:none}}
+.panel-controls{display:flex;flex-direction:column;gap:12px}
+.panel-header,.panel-guide{display:flex;align-items:center;flex-wrap:wrap;gap:13px;padding:16px;background:#1c2a3e;border:1px solid #364d6a;border-radius:16px}
+.panel-header>div:nth-child(2),.panel-guide>div{flex:1;min-width:160px}
+.panel-header strong,.panel-header span{display:block}
+.panel-header strong{font-size:21px;letter-spacing:-.5px}
+.panel-header span{color:#b8d2ef;font-size:14px;margin-top:5px}
+.panel-mark{width:46px;height:46px;display:grid;place-items:center;border-radius:13px;background:#305682;color:#d4e9ff}
+.panel-mark svg{width:29px;height:29px}
+.panel-controls .btn{min-height:45px;font-size:15px;font-weight:600}
+.panel-rows .option{border:0;border-top:1px solid #303b4c}
+.panel-flag{color:#9ee5cd;font-size:15px}
+.panel-controls .note,.panel-controls .panel-hint{margin:0;font-size:14px;line-height:1.42}
+.panel-guide{background:#131c29;border-color:#303f55}
+.panel-guide strong{font-size:17px}.panel-guide .note{margin-top:3px}
+.panel-hint{color:#a5b6cc}
+.panel-inline summary{cursor:pointer;padding:10px 0;color:#c9dfff}
+.panel-inline pre{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;padding:10px;border-radius:10px;background:#101720}
+@media(min-width:761px) and (max-height:640px){
+ .setting-menu{gap:3px}.setting-menu button{min-height:44px;padding-top:9px;padding-bottom:9px}
+ .panel-controls{gap:9px}.panel-header,.panel-guide{padding:13px}.panel-rows .option{padding:8px 0}
+}
+@media(max-width:760px),(max-height:500px){
+ .panel-controls{gap:8px}.panel-controls .note,.panel-controls .panel-hint{font-size:13px}
+ .panel-header,.panel-guide{padding:11px;gap:9px}.panel-header strong{font-size:18px}
+ .panel-mark{width:38px;height:38px}.panel-controls .btn{font-size:14px;padding:8px 10px}
+ .panel-rows .option{padding:7px 0}
+}
+@media(max-width:760px){.setting-menu{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px}.setting-menu button{font-size:13px;padding:9px 2px;min-height:42px}.setting-menu .locked-pane i{display:none}}
+@media(max-width:510px){.setting-menu{grid-template-columns:repeat(2,minmax(0,1fr))}.panel-header .btn,.panel-guide .btn{width:100%}}
+body.panel-integrated .nav-rail{padding-bottom:0}
+body.panel-integrated .nav-rail:after{bottom:0;height:15px}
+.panel-rows .option>div{flex:1;min-width:180px}
+.panel-rows .option .note{margin:4px 0 0;color:#a6b7c9}
+.panel-controls .panel-rows .option{padding:13px 0}
+@media(max-height:500px){
+ .panel-controls .panel-rows .option{padding:7px 0}
+ .panel-controls .panel-header,.panel-controls .panel-guide{padding:8px 10px}
+ .panel-controls .panel-rows .option .note{margin-top:2px}
+ .panel-controls .panel-hint{font-size:12px}
+}
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><div class="bar-pair"><button class="btn small" id="refreshBtn" aria-label="Refresh" title="Refresh"><span class="refresh-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></span><span id="refreshLabel" class="bar-word" aria-live="polite">Refresh</span></button><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg><span class="bar-word">Sleep</span></button></div></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
 <h2 id="bedTitle">Ready for sleep?</h2>
 <p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
@@ -2894,6 +2987,7 @@ var tab='Home';
 var data={};
 var bed=document.getElementById('bed'), moon=document.getElementById('moon'),startSleep=document.getElementById('bedStart');
 moon.onclick=function(){
+ hideReminder(false);
  document.getElementById('bedMessage').textContent='';
  bed.hidden=false;document.getElementById('bedCancel').focus()
 };
@@ -2912,10 +3006,28 @@ if(window.FirePanel){
  window.FirePanel.bedtime(false);
  document.querySelectorAll('#bed p')[1].textContent='Fire Panel will release the camera and let the display turn off. Use the power button if the screen stays off.';
 }
-var settingsUnlocked=false;
+var settingsUnlocked=false,lockScope='all',lastPublic='Display';
+function advanced(t){return ['App','Connections','PIN','Updates','Tracker'].indexOf(t)>=0}
+function needPin(){return !settingsUnlocked&&(!pinSet||lockScope!=='advanced'||advanced(section))}
+function scopePicker(pane){
+ var box=add(pane,'div',undefined,'option'),note=add(pane,'p','','note');
+ function draw(){
+   clear(box);add(box,'strong','Require PIN for');
+   var picker=segments(box,[['all','All settings'],['advanced','Advanced only']],lockScope,function(v){
+     if(v===lockScope)return;
+     Array.prototype.forEach.call(picker.children,function(b){b.disabled=true});
+     saveJson('/api/settings/access',{token:settingsToken,scope:v},function(r){
+       if(r.ok)lockScope=r.scope;
+       draw();if(!r.ok)note.textContent=r.error||'Unlock settings and try again.'
+     })
+   },'Require PIN for');
+   note.textContent='Advanced only keeps App, Connections, PIN, Updates and Tracker settings locked. Anyone can change Display, Weather and Faith, including prayer reminders.'
+ }
+ draw()
+}
 var settingsToken='';
 var unlockTimer;
-function lockSettings(redraw){updateConfirm='';if(settingsToken)saveJson('/api/settings/lock',{token:settingsToken},function(){});settingsUnlocked=false;settingsToken='';clearTimeout(unlockTimer);if(redraw)render()}
+function lockSettings(redraw){updateConfirm='';if(settingsToken)saveJson('/api/settings/lock',{token:settingsToken},function(){});settingsUnlocked=false;settingsToken='';clearTimeout(unlockTimer);if(lockScope==='advanced')section=lastPublic;if(redraw)render()}
 function opened(r){if(tab!=='Settings'){saveJson('/api/settings/lock',{token:r.token},function(){});return}settingsUnlocked=true;settingsToken=r.token||'';clearTimeout(unlockTimer);unlockTimer=setTimeout(function(){lockSettings(tab==='Settings')},Math.min(300,Number(pref.lockAfter)||300)*1000);render()}
 var pinSet=false,pinLength=0;
 var content=document.getElementById('content');
@@ -2928,6 +3040,7 @@ function syncText(){var note=document.getElementById('syncNote');var c=data.cale
 function statusMessage(container,d,type){var s=(d||{}).state;var map={unconfigured:'Not connected yet.',loading:'Checking…',dependency:'Calendar packages are missing.',error:'Could not refresh right now.',stale:'Showing cached information.'};if(map[s])add(container,'p',map[s],'empty');return s==='ok'||s==='stale'}
 function symbol(name){
  var shapes={
+ App:'<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 8h7v5H6zM16 8h2m-2 4h2M6 16h12"/>',
  Home:'<path d="M3 10 12 3l9 7v11h-6v-7H9v7H3Z"/>',
  Calendar:'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M7 14h2m3 0h2m3 0h1M7 17h2m3 0h2"/>',
  Weather:'<path d="M6 20a4 4 0 1 1 1-8 6 6 0 0 1 11-1 4.5 4.5 0 0 1 0 9ZM4 9a4 4 0 0 1 7-3M7 2v1M2 4l1 1m-2 4h1m11-5-1 1"/>',
@@ -2961,7 +3074,7 @@ var miniMonth=new Date();miniMonth=new Date(miniMonth.getFullYear(),miniMonth.ge
 function todayEntries(d){var now=new Date(),ds=new Date(now.getFullYear(),now.getMonth(),now.getDate()),de=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1),today=dateKey(now);return (d.agenda||[]).filter(function(e){if(e.all_day)return e.day===today||(e.start<=today&&e.end&&e.end>today);if(!e.start)return false;var a=new Date(e.start),b=new Date(e.end||e.start);return a<de&&(b>ds||a>=ds)});}
 function eventColor(e,i){var colors=[['#9bc3ff','#294a72'],['#82e4b3','#28513f'],['#ffbc79','#69462b'],['#c7a5ff','#4e3869'],['#ff9299','#67333e'],['#7bd8df','#254f57']];if(e.color&&/^#[0-9a-f]{6}$/i.test(e.color))return [e.color,'#252a34'];return colors[i%colors.length];}
 // Preferences stay in this browser. The PIN and all connections stay on the server.
-var defaults={autoPIN:'on',taskSource:'both',eventFilter:'all',trelloToday:'show',church:'catholic',orthoDate:'modern',jewish:'orthodox',region:'diaspora',otherFaith:'hide',barStyle:'both',faith:'off',faithCity:'Muscat',asr:'standard',method:'3',shema:'',nightfall:'tzeit85deg',testament:'both',bible:'web',prayer0:'07:00',prayer1:'12:00',prayer2:'19:00',clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
+var defaults={reminder:'off',reminderMinutes:'30',ishaEnd:'middle',autoPIN:'on',taskSource:'both',trelloToday:'show',church:'catholic',orthoDate:'modern',jewish:'orthodox',region:'diaspora',otherFaith:'hide',barStyle:'both',faith:'off',faithCity:'Muscat',asr:'standard',method:'3',shema:'',nightfall:'tzeit85deg',testament:'both',bible:'web',prayer0:'07:00',prayer1:'12:00',prayer2:'19:00',clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
 var pref={}, section='Display';
 try{pref=JSON.parse(localStorage.getItem('fire_display_v7')||'{}')||{}}catch(e){}
 Object.keys(defaults).forEach(function(k){if(typeof pref[k]!=='string')pref[k]=defaults[k]});
@@ -2991,51 +3104,78 @@ function minutesUntil(day,minutes){
  return Math.round((instant-now)/60000)
 }
 function locationPicker(box){
- var area=add(box,'div',undefined,'faith-place'),heading=add(area,'div',undefined,'option');
- add(heading,'strong','Prayer location');
- var current=add(heading,'span','','city-name');
- function show(){current.textContent=(pref.place?pref.place.name:pref.faithCity)+' · '+locationZone().replace(/_/g,' ')}
- show();
- var row=add(area,'div',undefined,'place-input');
- var q=add(row,'input');q.type='search';q.placeholder='Search city or town';q.setAttribute('aria-label','Find a city');
- var find=button(row,'Search','btn primary',search);
+ var area=add(box,'section',undefined,'quick-place'),title=add(area,'div',undefined,'place-head');
+ add(title,'strong','Prayer location');
+ var zoneText=add(title,'span');
+ var row=add(area,'div',undefined,'city-picker'),select=add(row,'select');
+ select.setAttribute('aria-label','Prayer location');
+ var places=[],recent=[];
+ try{recent=JSON.parse(localStorage.getItem('fire_cities_v1')||'[]')}catch(e){}
  var gps=button(row,'Use device','btn',function(){
-    if(!navigator.geolocation){hint.textContent='Location is unavailable here. Search for your city.';return}
-    gps.disabled=true;hint.textContent='Waiting for location permission…';
-    navigator.geolocation.getCurrentPosition(function(r){
-      gps.disabled=false;
-      var zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
-      choose({name:'My location',lat:+r.coords.latitude.toFixed(2),lon:+r.coords.longitude.toFixed(2),zone:zone})
-    },function(){gps.disabled=false;hint.textContent='Location unavailable. Search for your city instead.'},{enableHighAccuracy:false,timeout:9000,maximumAge:180000})
+   if(!navigator.geolocation){fallback();return}
+   gps.disabled=true;hint.textContent='Waiting for location permission…';
+   var timer=setTimeout(fallback,10000);
+   navigator.geolocation.getCurrentPosition(function(r){
+     clearTimeout(timer);if(!gps.disabled)return;
+     gps.disabled=false;
+     choose({name:'My location',lat:+r.coords.latitude.toFixed(2),lon:+r.coords.longitude.toFixed(2),zone:Intl.DateTimeFormat().resolvedOptions().timeZone})
+   },function(){clearTimeout(timer);fallback()},{enableHighAccuracy:false,timeout:8500,maximumAge:180000})
  });
- var matches=add(area,'div',undefined,'place-matches');
- var deviceZone=Intl.DateTimeFormat().resolvedOptions().timeZone||'';
- if(deviceZone.indexOf('/')>0&&deviceZone!==locationZone()){
-   var nearby=deviceZone.split('/').pop().replace(/_/g,' ');
-   button(matches,'Search near '+nearby,'btn small',function(){q.value=nearby;search()})
+ function fallback(){gps.disabled=false;hint.textContent='Choose a city from the list or search below.'}
+ var other=add(area,'details',undefined,'world-search');add(other,'summary','Find another city');
+ var line=add(other,'div',undefined,'city-picker');
+ var q=add(line,'input');q.type='search';q.placeholder='City or town';q.setAttribute('aria-label','Find a city');
+ var find=button(line,'Search','btn primary',search);
+ var matches=add(other,'div',undefined,'place-matches');
+ add(other,'p','City search by Open-Meteo and GeoNames. Device location uses the tablet’s time zone.','note');
+ var hint=add(area,'div','','city-hint');hint.setAttribute('role','status');
+ function draw(){
+    clear(select);places=[];
+    function group(name,rows){
+      if(!rows.length)return;
+      var g=add(select,'optgroup');g.label=name;
+      rows.forEach(function(v){
+        var val=typeof v.name==='string'?v:{name:v[0],lat:v[1],lon:v[2],zone:v[3]||'Asia/Muscat'};
+        var o=add(g,'option',val.name+(val.area?' · '+val.area:''));o.value=String(places.length);
+        if(val.name===pref.faithCity&&(!pref.place||val.zone===pref.place.zone&&Math.abs(val.lat-pref.place.lat)<0.001))o.selected=true;
+        places.push(val)
+      })
+    }
+    var om=[['Muscat',23.59,58.41],['Duqm',19.67,57.70],['Fahud',22.35,56.48],['Haima',19.96,56.28],['Ibri',23.23,56.52],['Khasab',26.18,56.25],['Masirah',20.66,58.89],['Nizwa',22.93,57.53],['Salalah',17.02,54.09],['Sohar',24.35,56.73],['Sur',22.57,59.53]];
+    var near=[['Abu Dhabi',24.45,54.38,'Asia/Dubai'],['Dubai',25.2,55.27,'Asia/Dubai'],['Karachi',24.86,67.01,'Asia/Karachi'],['Mumbai',19.08,72.88,'Asia/Kolkata'],['Riyadh',24.71,46.68,'Asia/Riyadh']];
+    function preset(p){return om.concat(near).some(function(v){return v[0]===p.name&&v[1]===p.lat&&v[2]===p.lon})}
+    var history=(pref.place&&!preset(pref.place)?[pref.place]:[]).concat(recent.filter(function(v){return v.name!==pref.faithCity&&!preset(v)}));
+    group('Recent',history);group('Oman',om);group('Nearby',near);
+    zoneText.textContent=locationZone().replace(/_/g,' ')
  }
- var hint=add(area,'p','Search worldwide via Open-Meteo and GeoNames. Device uses approximate coordinates and the tablet’s time zone. Times use your selected location.','note');
  function choose(v){
    if(!document.body.contains(area))return;
-   try{partsAt(new Date(),v.zone)}catch(e){hint.textContent='This time zone is unavailable on the tablet. Choose a nearby city.';return}
-   pref.place=v;pref.faithCity=v.name;faithOffset=0;saveView();show();clear(matches);q.value='';
-   hint.textContent='Saved · '+v.name+' · '+v.lat+', '+v.lon
+   try{partsAt(new Date(),v.zone)}catch(e){hint.textContent='Time zone unavailable. Choose a nearby city.';draw();return}
+   pref.place=v;pref.faithCity=v.name;faithOffset=0;saveView();clear(matches);q.value='';other.open=false;
+   if(v.area){
+     recent=[v].concat(recent.filter(function(p){return p.name!==v.name||p.zone!==v.zone})).slice(0,5);
+     try{localStorage.setItem('fire_cities_v1',JSON.stringify(recent))}catch(e){}
+   }
+   draw();hint.textContent='Saved · '+v.name
  }
+ select.onchange=function(){choose(places[Number(select.value)])};
  function search(){
-   if(q.value.trim().length<2){hint.textContent='Enter at least two characters.';return}
+   if(q.value.trim().length<2){hint.textContent='Enter at least two letters.';return}
    find.disabled=true;clear(matches);hint.textContent='Searching…';
    saveJson('/api/search-place',{token:settingsToken,query:q.value.trim()},function(r){
      find.disabled=false;
      if(!r.ok){hint.textContent=r.error||'Check your connection.';return}
-     hint.textContent=r.places.length?'Select a location · Open-Meteo / GeoNames':'No matches. Try a nearby town.';
+     hint.textContent=r.places.length?'':'No matches. Try a nearby town.';
      r.places.forEach(function(v){
-        var b=button(matches,undefined,'btn',function(){choose(v)});
-        add(b,'b',v.name);add(b,'small',v.area||v.zone)
+       var b=button(matches,undefined,'btn',function(){choose(v)});
+       add(b,'b',v.name);add(b,'small',v.area||v.zone)
      })
    })
  }
- q.onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();search()}}
+ q.onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();search()}};
+ draw()
 }
+
 function holyYear(y){
  var key=y+pref.region;
  if(!hebYears[key]&&!holyPending[key]&&!(holyRetry[key]>Date.now())){
@@ -3102,7 +3242,7 @@ function ceremonyBar(wrap,day,live){
  var bar=add(wrap,'div',undefined,'holy-bar'),items=ceremonies(day,live),next=false;
  if(!items.length){
    for(var j=1;j<=7;j++){
-     var future=dateKey(shift(parseDay(day),j));if(future>faithDate(7))break;
+     var future=dateKey(shift(parseDay(day),j));if(future>faithDate(3))break;
      var coming=ceremonies(future).filter(function(e){return !e.muted});
      if(coming.length){items=coming;next=true;break}
    }
@@ -3132,7 +3272,7 @@ function faithRead(day,force){
    var x=new XMLHttpRequest();x.open('POST','/api/faith');x.timeout=21000;x.setRequestHeader('Content-Type','application/json');
    function got(r){
      delete faithPending[key];if(!r.ok&&old&&old.ok){r=old;r.stale=true}
-     r.seen=Date.now();faithStore[key]=r;
+     r.seen=Date.now();faithStore[key]=r;queueReminder();
      if(tab==='Faith'&&JSON.stringify(faithParams(day))===key)renderQuiet()
    }
    x.onload=function(){var r={};try{r=JSON.parse(x.responseText)}catch(e){}got(r)};
@@ -3178,6 +3318,7 @@ function faithSettings(pane){
    clear(extra);var k=pref.faith;
    if(!faithRows[k]){add(extra,'p','Choose a tradition to show the tab. Turning it off keeps your check-ins and stops requests.','note');return}
    locationPicker(extra);
+   reminderSettings(extra,k);
    option(extra,'Other faiths’ observances','otherFaith',[['hide','Hide'],['show','Show in grey']]);
    if(k==='islam'){
      option(extra,'Asr school','asr',pairs(schools));
@@ -3205,7 +3346,7 @@ function faithSettings(pane){
      });
      add(extra,'p','Choose personal prayer times in the selected time zone. Each tradition saves its own times and readings. The daily reading rotates through a short selection from Bible API.','note')
    }
-   add(extra,'p','Review the last week and preview the next seven days. Check-ins stay on this device. Calendar observances are a selection and may differ by community. Islamic calendar estimates can differ from moon sightings. Jewish festivals use Hebcal.com (CC BY 4.0).','note')
+   add(extra,'p','Today is in the middle, with three days on either side. Check-ins stay on this device. Calendar observances are a selection and may differ by community. Islamic calendar estimates can differ from moon sightings. Jewish festivals use Hebcal.com (CC BY 4.0).','note')
  }
  segments(opts,[['off','Off'],['islam','Islam'],['christianity','Christianity'],['judaism','Judaism']],pref.faith,function(k){
     pref.faith=k;faithOffset=0;faithTabs();saveView();renderTabs();draw()
@@ -3265,7 +3406,7 @@ function renderFaith(force){
  add(left,'small',past?(future?'UPCOMING':'DAILY RECORD'):tomorrow?'TOMORROW':'NEXT PRAYER');
  add(left,'strong',past?shortDate(day):tomorrow?names[0]:names[next]||'—');
  if(past){button(eta,'Today','btn small',function(){faithOffset=0;renderQuiet()})}
- else{add(eta,'small',diff==null?(tomorrow?(following?'TIMES UNAVAILABLE':'LOADING…'):'OMAN TIME'):('IN '+(diff>=60?Math.floor(diff/60)+' H ':'')+diff%60+' MIN'));add(eta,'strong',faithTime(at))}
+ else{add(eta,'small',diff==null?(tomorrow?(following?'TIMES UNAVAILABLE':'LOADING…'):'LOCAL TIME'):('IN '+(diff>=60?Math.floor(diff/60)+' H ':'')+diff%60+' MIN'));add(eta,'strong',faithTime(at))}
  if(times.length)add(main,'div',undefined,'faith-sky').innerHTML=faithArt(times,minute,next,past);
  else add(main,'div',load?'Times unavailable. Check your connection.':'Getting local times…','faith-empty');
  var desc=add(main,'div',undefined,'faith-desc');
@@ -3298,7 +3439,7 @@ function renderFaith(force){
  });
  ceremonyBar(wrap,day,a);
  var week=add(wrap,'div',undefined,'faith-week');
- for(var n=-6;n<=7;n++)(function(offset){
+ for(var n=-3;n<=3;n++)(function(offset){
     var k=faithDate(offset),value=prayerCount(k),d=parseDay(k);
     var b=button(week,undefined,offset===faithOffset?'selected':'',function(){faithOffset=offset;renderQuiet()});
     b.dataset.offset=offset;
@@ -3377,6 +3518,143 @@ function completionSettings(box){
 }
 
 faithTabs();
+// Reminders run only in the live page. The separate bedtime page has no scheduler.
+var notice=null,noticeTimer=0,noticeQueue=0,lastInput=Date.now(),lastNotice={},lastNoticeMinute='';
+try{lastNotice=JSON.parse(localStorage.getItem('fire_notice_v1')||'{}')||{}}catch(e){}
+function reminderSettings(parent,k){
+ var box=add(parent,'div',undefined,'reminder-settings'),line=add(box,'div',undefined,'option');
+ add(line,'strong','Prayer reminders');
+ var more=add(box,'div');
+ function details(){
+   clear(more);if(pref.reminder==='off')return;
+   if(k==='islam'){
+     option(more,'Isha reminder ends','ishaEnd',[['middle','Midpoint of night'],['fajr','Next Fajr']])
+   }else{
+     option(more,'Reminder window','reminderMinutes',[['15','15 min'],['30','30 min'],['60','1 hour']])
+   }
+   var help=add(more,'div',undefined,'notice-help');
+   add(help,'span','Waits for activity while dimmed. Shows once per prayer for up to 45 seconds.','note');
+   button(help,'Preview','btn small',function(){
+     showReminder({name:faithRows[k][0],start:326,end:k==='islam'?407:326+Number(pref.reminderMinutes),day:faithDate(0),preview:true})
+   })
+ }
+ segments(line,[['off','Off'],['popup','Top right'],['full','Full screen']],pref.reminder,function(v){
+    pref.reminder=v;saveView();details()
+ },'Prayer reminders');details()
+}
+function awake(){
+ if(document.hidden||!bed.hidden||document.getElementById('addTodo'))return false;
+ if(window.FirePanel&&window.FirePanel.dashboardActive){
+   try{return !!window.FirePanel.dashboardActive()}catch(e){return false}
+ }
+ return Date.now()-lastInput<60000
+}
+function activePrayer(){
+ var kind=pref.faith,now=faithNow(),minute=now.getUTCHours()*60+now.getUTCMinutes(),day=faithDate(0);
+ function read(offset){
+   if(kind==='christianity')return {times:[0,1,2].map(function(i){var hm=pref['prayer'+i].split(':');return 60*Number(hm[0])+Number(hm[1])})};
+   var res=faithRead(faithDate(offset));return res&&res.ok?res.data:null
+ }
+ var a=read(0);if(!a||!a.times)return null;
+ var next=null;
+ if(minute<a.times[0]){
+   if(kind!=='islam'&&minute>=Number(pref.reminderMinutes))return null;
+   next=a;a=read(-1);day=faithDate(-1);minute+=1440;
+   if(!a||!a.times)return null
+ }
+ var t=a.times.slice(),ends=[];
+ if(kind==='islam'){
+    if(t[4]<t[3])t[4]+=1440;
+    ends=[a.rise,t[2],a.sunset,t[4]];
+    if(minute>=t[4]){
+       next=next||read(1);
+       if(!next||!next.times)return null;
+       var sunriseLimit=1440+next.times[0];
+       ends[4]=pref.ishaEnd==='fajr'?sunriseLimit:Math.floor((a.sunset+sunriseLimit)/2)
+    }
+ }else{
+    ends=t.map(function(start,i){return Math.min(start+Number(pref.reminderMinutes),t[i+1]||1440+(next||a).times[0])})
+ }
+ for(var i=t.length-1;i>=0;i--){
+   if(minute>=t[i]&&minute<ends[i]){
+     var name=faithRows[kind][i],id=kind+'|'+day+'|'+name;
+     if(lastNotice[id]||(prayerLog[prayerKey(day)]||{})[name])return null;
+     return {id:id,name:name,day:day,start:t[i]%1440,end:ends[i]%1440,overnight:ends[i]>=1440&&t[i]<1440}
+   }
+ }
+ return null
+}
+function hideReminder(seen){
+ if(!notice)return;
+ var n=notice;notice=null;clearTimeout(noticeTimer);
+ if(n.node.parentNode)n.node.parentNode.removeChild(n.node);
+ if(seen&&!n.preview){
+    lastNotice[n.id]=Date.now();
+    Object.keys(lastNotice).forEach(function(id){if(Date.now()-lastNotice[id]>4*86400000)delete lastNotice[id]});
+    try{localStorage.setItem('fire_notice_v1',JSON.stringify(lastNotice))}catch(e){}
+ }
+ if(n.focus&&document.body.contains(n.focus)&&n.focus!==document.body)n.focus.focus()
+}
+function showReminder(n){
+ hideReminder(false);
+ var full=pref.reminder==='full';
+ var root=add(document.body,'section',undefined,'prayer-notice '+(full?'notice-full':'notice-popup'));
+ n.node=root;n.focus=document.activeElement;notice=n;
+ root.setAttribute('role',full?'dialog':'status');root.setAttribute('aria-label','Prayer reminder');
+ if(full)root.setAttribute('aria-modal','true');
+ var inner=add(root,'div',undefined,'notice-inner');
+ var intro=add(inner,'div',undefined,'notice-intro');
+ add(intro,'span').innerHTML=symbol('Faith');
+ add(intro,'span',(n.preview?'Sample reminder':pref.faithCity)+' · '+shortDate(n.day));
+ add(inner,'h2',pref.faith==='islam'?'It’s '+n.name+' time':n.name);
+ var times=add(inner,'div',undefined,'notice-times');
+ function label(title,time){var b=add(times,'div');add(b,'small',title);add(b,'b',faithTime(time))}
+ label('Starts',n.start);
+ add(times,'span','→');
+ label((pref.faith==='islam'&&n.name!=='Isha'?'Ends':'Reminder ends')+(n.overnight?' tomorrow':''),n.end);
+ var actions=add(inner,'div',undefined,'notice-actions');
+ var dismiss=button(actions,n.preview?'Close preview':'Dismiss','notice-close',function(){hideReminder(true)});
+ if(!n.preview)button(actions,'Mark prayed','notice-done',function(){
+   var key=prayerKey(n.day);if(!prayerLog[key])prayerLog[key]={};prayerLog[key][n.name]=true;
+   try{localStorage.setItem('fire_prayers_v1',JSON.stringify(prayerLog))}catch(e){alert('Saved only until reload. Browser storage is unavailable.')}
+   hideReminder(true);if(tab==='Faith')renderQuiet()
+ });
+ if(full){
+   dismiss.focus();
+   root.onkeydown=function(e){
+     if(e.key==='Tab'){e.preventDefault();(document.activeElement===dismiss?actions.lastChild:dismiss).focus()}
+   }
+ }
+ noticeTimer=setTimeout(function(){if(notice===n)hideReminder(awake())},45000)
+}
+function checkReminder(){
+ if(notice&&notice.preview){if(tab!=='Settings'||!awake())hideReminder(false);return}
+ if(pref.reminder==='off'||!faithRows[pref.faith]||tab==='Settings'||!awake()){hideReminder(false);return}
+ var next=activePrayer();
+ if(notice&&(!next||notice.id!==next.id))hideReminder(false);
+ if(next&&!notice)showReminder(next)
+}
+function queueReminder(){
+ if(noticeQueue)return;
+ noticeQueue=setTimeout(function(){noticeQueue=0;checkReminder()},150)
+}
+function beginReminders(){
+ function input(){var inactive=Date.now()-lastInput>=60000;lastInput=Date.now();if(inactive)queueReminder()}
+ function resume(){lastInput=Date.now();queueReminder()}
+ window.fireActivityChanged=function(){if(!awake())hideReminder(false);else queueReminder()};
+ document.addEventListener('visibilitychange',function(){if(document.hidden)hideReminder(false);else resume()});
+ window.addEventListener('focus',resume);
+ window.addEventListener('pageshow',resume);
+ ['touchstart','pointerdown','keydown','wheel'].forEach(function(k){document.addEventListener(k,input,true)});
+ document.addEventListener('keydown',function(e){if(notice&&e.key==='Escape'){e.preventDefault();hideReminder(true)}});
+ setInterval(function(){
+   if(!notice&&pref.reminder==='off')return;
+   var now=Math.floor(Date.now()/60000);
+   if(lastNoticeMinute!==now){lastNoticeMinute=now;checkReminder()}
+   else if(notice&&!awake())hideReminder(false)
+ },1000);queueReminder()
+}
+
 function enterWeather(){
  layer=pref.layer;radius=pref.radius;hour=Number(pref.forecast);city='Muscat';showReadings=pref.values==='show'
 }
@@ -3659,7 +3937,7 @@ function renderAtlas(){
  var bar=add(page,'div',undefined,'wx-toolbar');
  var labels=button(bar,'Values','values-button',function(){showReadings=!showReadings;renderQuiet()});
  labels.setAttribute('aria-pressed',String(showReadings));
- segments(bar,layers,layer,function(k){layer=k;renderQuiet()},'Weather layer');
+ segments(bar,layers.filter(function(x){return x[0]===pref.layer}).concat(layers.filter(function(x){return x[0]!==pref.layer})),layer,function(k){layer=k;renderQuiet()},'Weather layer');
  segments(bar,scales,radius,function(k){radius=k;city='Muscat';render()},'Radius around Muscat');
  var body=add(page,'div',undefined,'wx-body'),left=card(body,null,'map-card'),side=card(body,null,'location-card');
  var batch=batches[radius],points=batch?batch.points:[],main=points[0],state=mapStatus[radius];
@@ -3847,10 +4125,10 @@ function taskDialog(list){
 }
 function connections141(parent){
  add(parent,'h3','Today’s tasks','subhead');
- option(parent,'Task sources','taskSource',[['both','Both'],['ms','Microsoft'],['google','Google Calendar']]);
- option(parent,'Calendar entries','eventFilter',[['all','All events'],['allDay','All day'],['tasks','Google Tasks only']]);
+ option(parent,'Task sources','taskSource',[['both','Both'],['ms','Microsoft'],['google','Google Tasks']]);
+
  option(parent,'Trello cards','trelloToday',[['show','Show'],['hide','Hide']]);
- add(parent,'p','Google includes events from your connected calendars and dated Google Tasks. Event check-offs stay on this tablet and also mark Schedule.','note');
+ add(parent,'p','Only dated tasks appear here. Google Calendar events stay in Schedule and the calendar. Google Tasks check-offs are local.','note');
  add(parent,'h3','Google Calendars','subhead');
  var list=add(parent,'div'),inputs=add(parent,'div',undefined,'feed-inputs');
  var name=field(inputs,'Calendar name','text','feedName','School or family');
@@ -3920,16 +4198,9 @@ function renderTasks(panel){
    (t.tasks||[]).forEach(function(v){if(v.date===today)items.push({name:v.title,id:v.id,done:v.done,kind:'ms',list:'To Do · '+t.name})})
  }
  if(google){
-   var c=data.calendar||{},g=data.google||{};
+   var g=data.google||{};
    if(g.state==='error'||g.state==='stale')info('Google Tasks could not refresh.');
    (g.tasks||[]).forEach(function(x){if(x.day===today)items.push(Object.assign({},x,{kind:'google',list:'Google · '+x.list}))});
-   if(pref.eventFilter!=='tasks'){
-     if(c.partial&&c.partial.length)info('Unavailable · '+c.partial.join(', '));
-     todayEntries(c).forEach(function(e){
-       if(pref.eventFilter==='allDay'&&!e.all_day)return;
-       items.push(Object.assign({},e,{kind:'schedule',list:(e.all_day?'All day':headerTime(new Date(e.start)))+' · '+(e.source||'Calendar')}))
-     })
-   }
  }
  if(pref.trelloToday==='show'){
    var cards=[];
@@ -4021,7 +4292,7 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
  if(d.partial&&d.partial.length)add(agenda,'p','Unavailable · '+d.partial.join(', '),'note');
  var available=d.state==='unconfigured'&&faithRows[pref.faith]?true:statusMessage(agenda,d);
  var scroll=add(agenda,'div',undefined,'agenda-scroll'),count=0;
- (selectedDay?[selectedDay]:Object.keys(byDate)).forEach(function(k){
+ (selectedDay?[selectedDay]:Object.keys(byDate).filter(function(k){return k>=today})).forEach(function(k){
    var es=byDate[k]||[];if(!es.length)return;count+=es.length;
    var group=add(scroll,'section',undefined,'agenda-group');group.dataset.date=k;
    var datebutton=button(group,parseDay(k).toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'short'}),'agenda-date',function(){selectedDay=selectedDay?'':k;render()});
@@ -4039,7 +4310,7 @@ function renderCalendar(){var wrap=add(content,'div',undefined,'calendar-wrap ca
      add(row,'div',e.name,'agenda-name');row.classList.toggle('is-finished',isComplete(e.google?'google':e.microsoft?'ms':e.task?'trello':'schedule',e,k))
    })
  });
- if(!count&&available)add(scroll,'p',selectedDay?'No events on this day.':'No events this month.','empty');
+ if(!count&&(available||d.state==='unconfigured'))add(scroll,'p',selectedDay?'No events on this day.':key<today.slice(0,7)?'Select a date to view past events.':'Nothing else scheduled this month.','empty');
  monthRequest(false)
 }
 
@@ -4283,6 +4554,7 @@ function installUpdate(){
  })
 }
 var panelBridge=window.FirePanel||null;
+if(panelBridge&&panelBridge.appSettings&&panelBridge.userGuide)document.body.classList.add('panel-integrated');
 function showFire(pane){
  var wrap=add(pane,'section',undefined,'fire-settings');
  var heading=add(wrap,'div',undefined,'fire-title');
@@ -4354,13 +4626,70 @@ function showFire(pane){
  add(wrap,'p','For Appstore apps, turn off Automatic Updates in Amazon Appstore settings.','note');
  query(false)
 }
+// The two-finger recovery menu routes through the dashboard's normal PIN gate.
+window.openPanelSection=function(){
+ if(!bed.hidden||document.getElementById('addTodo'))return false;
+ hideReminder(false);
+ if(tab!=='Settings')fromTab=tab;
+ section='App';tab='Settings';content.scrollTop=0;render();
+ return true
+};
+function appSettings(box){
+ var inPanel=!!panelBridge,ready=!!(inPanel&&panelBridge.appSettings&&panelBridge.userGuide);
+ var wrap=add(box,'div',undefined,'panel-controls');
+ var hero=add(wrap,'div',undefined,'panel-header');
+ var mark=add(hero,'div',undefined,'panel-mark');mark.innerHTML=symbol('App');
+ var identity=add(hero,'div');
+ var version='';
+ try{version=inPanel&&panelBridge.panelVersion?' '+panelBridge.panelVersion():''}catch(e){}
+ add(identity,'strong','Fire Panel'+version);
+ add(identity,'span',ready?'Connected to this tablet':inPanel?'Update to Fire Panel 2.2':'Browser preview');
+ var tip=add(wrap,'p','','note');
+ function command(name){
+   if(!settingsUnlocked||tab!=='Settings'||section!=='App')return;
+   try{panelBridge[name]()}catch(e){tip.textContent='Could not open Fire Panel. Reopen the app and try again.'}
+ }
+ if(ready){
+   var launch=button(hero,'Open app settings','btn primary',function(){command('appSettings')});
+   launch.setAttribute('aria-label','Open app settings');
+   tip.textContent='Change the URL, camera, display and boot options. Fire Panel may ask for its code.'
+ }else{
+   tip.textContent=inPanel?'Use the floating gear in this version. Install Fire Panel 2.2 from Updates to open settings here.':'Open this dashboard in Fire Panel 2.2 on your tablet for native settings and the offline guide.'
+ }
+ var list=add(wrap,'div',undefined,'panel-rows');
+ if(inPanel&&panelBridge.motionSettings&&panelBridge.motionEnabled)motionSettings(list);
+ if(ready&&panelBridge.wakePrompt){
+   var row=add(list,'div',undefined,'option');var wake=add(row,'div');add(wake,'strong','Power return prompt');
+   var value=add(row,'span','','panel-flag');
+   window.refreshPanelInfo=function(){
+     if(!document.body.contains(box)||!settingsUnlocked)return;
+     try{var v=panelBridge.wakePrompt();value.textContent=v==='off'?'Off':v+' seconds'}catch(e){value.textContent='Unavailable'}
+   };
+   window.refreshPanelInfo();
+   add(wake,'p','Change the duration in App settings → Bedtime.','note')
+ }
+ var guide=add(wrap,'div',undefined,'panel-guide');
+ var copy=add(guide,'div');add(copy,'strong','Use your own dashboard');
+ add(copy,'p','Add Fire Panel links to your web app.','note');
+ if(ready)button(guide,'User guide','btn',function(){command('userGuide')});
+ else{
+   var fallback=add(wrap,'details',undefined,'panel-inline');
+   add(fallback,'summary','Integration instructions');
+   add(fallback,'p','Set Dashboard URL in Fire Panel to your site. Place these links in its settings menu, then test them in Fire Panel 2.2.','note');
+   add(fallback,'pre','<a href="firepanel://settings">App settings</a>\n<a href="firepanel://guide">User guide</a>');
+   add(fallback,'p','To hide the floating gear, add this tag to the page head.','note');
+   add(fallback,'pre','<meta name="firepanel-settings" content="integrated">')
+ }
+ if(ready)add(wrap,'p','Hold two fingers still for two seconds to open the Fire Panel menu.','panel-hint')
+}
+
 function motionSettings(box){
  if(!panelBridge)return;
- var panel=add(box,'div',undefined,'option');add(panel,'strong','Daytime motion wake');
+ var panel=add(box,'div',undefined,'option');var info=add(panel,'div');add(info,'strong','Daytime motion wake');
  var b=button(panel,'','btn small',function(){panelBridge.motionSettings()});
  window.displayMotion=function(){b.textContent=panelBridge.motionEnabled()?'On':'Off'};
  window.displayMotion();
- add(box,'p','When enabled, the display dims after one idle minute. Motion or a tap restores it. Bedtime releases the camera.','note')
+ add(info,'p','Wake on motion or touch. Bedtime stops the camera.','note')
 }
 
 function gitSettings(pane){
@@ -4370,7 +4699,7 @@ function gitSettings(pane){
  var check=button(header,'Check for updates now','btn primary',function(){request(dirty?'savecheck':'check')});
  var releases=add(wrap,'div',undefined,'release-pair');
  var dash=add(releases,'div',undefined,'release-line'), dashText=add(dash,'div');
- add(dashText,'strong','Dashboard · v14.1');
+ add(dashText,'strong','Dashboard · v14.3');
  var status=add(dashText,'div','','gh-status');status.setAttribute('role','status');
  var install=button(dash,'Review','btn',function(){
    if(install.textContent==='Confirm install')request('install');else{install.textContent='Confirm install';status.textContent='Install '+stage.label+'? This file will run with Termux permissions.'}
@@ -4397,7 +4726,7 @@ function gitSettings(pane){
    if(panel){
      var size=(panel.size/1048576).toFixed(1)+' MB';
      note=ready?'v'+panel.version+' · '+panel.label+' · '+size:'Up to date · build '+build;
-     if(!build&&panel.build<14)note='Earlier build on GitHub. Upload FirePanel_V2.apk to enable app updates.';
+     if(!build&&panel.build<14)note='Earlier build on GitHub. Upload FirePanel_V2.2.apk to enable app updates.';
      if(ready&&!nativeInstall)note+=panel.bootstrap?' · Open the saved APK once to enable in-app updates.':' · Install Fire Panel V2 first.';
      if(panelIssue)note+=' · '+panelIssue
    }
@@ -4436,7 +4765,7 @@ function gitSettings(pane){
  var forget=add(forgetLine,'input');forget.type='checkbox';
  add(forgetLine,'span','Remove saved token');
  var resolved=add(access,'p','','note');
- add(access,'p','Attach FirePanel.apk or FirePanel_V2.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch.','note');
+ add(access,'p','Attach FirePanel.apk or FirePanel_V2.2.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch.','note');
  add(access,'p','For private repositories, use a fine-grained token limited to this repository with Contents set to Read-only. It stays in private Termux storage.','note');
  var row=add(wrap,'div',undefined,'gh-end');
  var hint=add(row,'div',undefined,'note');
@@ -4547,6 +4876,7 @@ function showGate(){
  function close(){
    if(sending)return;
    if(first){first='';digits='';message='';paint();return}
+   if(lockScope==='advanced'&&pinSet){section=lastPublic;render();return}
    tab=fromTab;lockSettings(false);render()
  }
  function paint(){
@@ -4600,25 +4930,32 @@ function showGate(){
 document.addEventListener('keydown',function(e){if(handlePin)handlePin(e)});
 
 function renderSettings(){
- if(!settingsUnlocked){showGate();return}
+ if(needPin()){showGate();return}
  var wrap=add(content,'div',undefined,'control-room');
  var head=add(wrap,'div',undefined,'control-head');add(head,'h2','Settings');
- var lock=button(head,'Lock settings','btn small',function(){lockSettings(true)});
+ if(settingsUnlocked)button(head,'Lock settings','btn small',function(){lockSettings(true)});
+ else button(head,'Unlock advanced','btn small',function(){section='Connections';render()});
  var grid=add(wrap,'div',undefined,'controls-grid');
  var menu=add(grid,'div',undefined,'setting-menu'),box=card(grid,null,'setting-pane');
- var panels=['Display','Weather','Connections','PIN','Updates','Tracker','Faith'];
+ var panels=['Display','Weather','App','Connections','PIN','Updates','Tracker','Faith'];
  panels.forEach(function(t,i){
    var b=button(menu,undefined,section===t?'current':'',function(){
      if(section===t)return;
-     section=t;content.scrollTop=0;
-     Array.prototype.forEach.call(menu.children,function(el){el.className=el===b?'current':''});
+     section=t;content.scrollTop=0;box.scrollTop=0;
+     if(needPin()){render();return}
+     if(!advanced(t))lastPublic=t;
+     Array.prototype.forEach.call(menu.children,function(el){el.classList.toggle('current',el===b)});
      Array.prototype.forEach.call(box.children,function(el,j){el.hidden=j!==i})
    });
-   add(b,'span').innerHTML=symbol(t);add(b,'b',t)
+   add(b,'span').innerHTML=symbol(t);add(b,'b',t);
+   if(!settingsUnlocked&&advanced(t)){
+     b.classList.add('locked-pane');b.setAttribute('aria-label',t+' · PIN required');
+     add(b,'i').innerHTML='<svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" fill="none" stroke-width="2"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>'
+   }
  });
  function pane(title,subtitle){
    var node=add(box,'div',undefined,'subpane');node.hidden=title!==section;
-   add(node,'h2',title);add(node,'p',subtitle,'note');return node
+   add(node,'h2',title);if(subtitle)add(node,'p',subtitle,'note');return node
  }
  var disp=pane('Display','Customize the dashboard on this browser.');
  var toggle=[['show','Show'],['hide','Hide']];
@@ -4633,7 +4970,7 @@ function renderSettings(){
  option(disp,'Refresh & sleep','barStyle',[['both','Icons + text'],['icons','Icons only']]);
  option(disp,'Battery indicator','battery',toggle);
  option(disp,'Refresh animation','motion',[['on','On'],['off','Off']]);
- motionSettings(disp);
+
  sub(disp,'Home & calendar');
  option(disp,'Home layout','layout',[['wide','Wider progress'],['even','Equal tiles']]);
  option(disp,'Home habit marks','marks',toggle);
@@ -4651,29 +4988,37 @@ function renderSettings(){
  option(weather,'Wind speed','wind',[['km/h','km/h'],['m/s','m/s'],['mph','mph']]);
 
  
+ var note=add(wrap,'div','Preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
+ if(!settingsUnlocked){
+   ['App','Connections','PIN','Updates','Tracker'].forEach(function(t){var inert=add(box,'div');inert.hidden=true});
+   faithSettings(pane('Faith','Choose the tradition and daily practices you want to see.'));
+   return
+ }
+ appSettings(pane('App',''));
  var integrations=pane('Connections','Only fill in the values you want to change. Saved credentials stay hidden.');
  var pinCard=pane('PIN','Settings also lock when you leave. A new timeout applies the next time you unlock.');
+ scopePicker(pinCard);
  option(pinCard,'Auto-submit PIN','autoPIN',[['on','On'],['off','Off']]);
  add(pinCard,'p','Automatically check the PIN after the last digit. The PIN length is learned on the first successful unlock.','note');
  option(pinCard,'Lock after','lockAfter',[['60','1 min'],['120','2 min'],['300','5 min']]);
  sub(pinCard,'Change PIN');
- var updatesPane=pane('Updates','Fire Dashboard v14.1 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
+ var updatesPane=pane('Updates','Fire Dashboard v14.3 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  faithSettings(pane('Faith','Choose the tradition and daily practices you want to see.'));
  connections141(integrations);completionSettings(integrations);
- var note=add(wrap,'div','Display and weather preferences save automatically on this browser.','note');note.id='prefNote';note.setAttribute('role','status');
+
   todoSetup(integrations);
  var forms=add(integrations,'div',undefined,'settings-grid'); var left=add(forms,'div',undefined,'stack'); var right=add(forms,'div',undefined,'stack'); field(left,'Trello board ID / short link','text','cfgBoard','Leave blank to keep current value'); field(right,'Trello API key','password','cfgKey','Leave blank to keep current value'); field(right,'Trello read-only token','password','cfgToken','Leave blank to keep current value'); var msg=add(integrations,'div',''); var row=add(integrations,'div',undefined,'row wrap'); var saveBtn=add(row,'button','Save integrations','btn primary');  saveBtn.onclick=function(){saveJson('/api/settings/update',{token:settingsToken,trello_board:document.getElementById('cfgBoard').value,trello_key:document.getElementById('cfgKey').value,trello_token:document.getElementById('cfgToken').value},function(r){if(r.ok){msg.textContent='Saved. Refreshing data…';msg.className='success';monthGeneration++;monthViews={};monthPending={}; sync(true);  document.getElementById('cfgBoard').value=''; document.getElementById('cfgKey').value=''; document.getElementById('cfgToken').value='';} else {msg.textContent=r.error||'Save failed.';msg.className='error';}})}; 
   field(pinCard,'Current PIN','password','oldPin','Required'); field(pinCard,'New PIN','password','nextPin','6–12 digits'); field(pinCard,'Confirm new PIN','password','nextPin2','Repeat new PIN'); var msg2=add(pinCard,'div',''); var pinBtn=add(pinCard,'button','Change PIN','btn wide'); pinBtn.onclick=function(){var oldp=document.getElementById('oldPin').value; var n1=document.getElementById('nextPin').value; var n2=document.getElementById('nextPin2').value; if(!/^\d{6,12}$/.test(n1)){msg2.textContent='New PIN must contain 6–12 digits.';msg2.className='error';return} if(n1!==n2){msg2.textContent='New PINs do not match.';msg2.className='error';return} saveJson('/api/settings/change-pin',{token:settingsToken,pin:oldp,new_pin:n1},function(r){if(r.ok){pinLength=n1.length;lockSettings(true);}else{msg2.textContent=r.error||'PIN change failed.';msg2.className='error';}})};
 }
- function render(){handlePin=null;document.body.classList.toggle('pin-active',tab==='Settings'&&!settingsUnlocked);if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Faith')renderFaith(false); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
+ function render(){handlePin=null;queueReminder();document.body.classList.toggle('pin-active',tab==='Settings'&&needPin());if(dateObserver){dateObserver.disconnect();dateObserver=null}relayout=null;renderTabs(); clear(content); syncText(); if(tab==='Home') renderHome(); else if(tab==='Faith')renderFaith(false); else if(tab==='Calendar') renderCalendar(); else if(tab==='Timeline') renderTimeline(); else if(tab==='Weather') renderAtlas(); else if(tab==='Trello') renderTrello(); else if(tab==='Tracker') renderTracker(); else if(tab==='AI') renderAI(); else renderSettings();}
  function renderQuiet(){var top=content.scrollTop;var panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');var offsets=[];for(var i=0;i<panels.length;i++)offsets.push([panels[i].scrollTop,panels[i].scrollLeft]);render();content.scrollTop=top;panels=content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');for(var j=0;j<panels.length&&j<offsets.length;j++){panels[j].scrollTop=offsets[j][0];panels[j].scrollLeft=offsets[j][1]}}
  var minuteKey=''; function tick(){var d=new Date();var m=dateKey(d)+' '+localTime(d);if(minuteKey&&minuteKey!==m&&(tab==='Faith'||tab==='Home'||tab==='Timeline'||tab==='Calendar'||(tab==='Tracker'&&!trackerDirty&&minuteKey.slice(0,10)!==m.slice(0,10))))renderQuiet();minuteKey=m; document.getElementById('clock').textContent=headerTime(d); var pc=document.querySelector('.pin-clock');if(pc)pc.textContent=headerTime(d);document.getElementById('date').textContent=d.toLocaleDateString([],pref.dateStyle==='short'?{weekday:'short',day:'numeric',month:'short'}:{weekday:'long',day:'numeric',month:'long',year:'numeric'}); updateProgress(); }
  var previous='',manualBusy=false;
  window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
  document.addEventListener('visibilitychange',function(){if(!document.hidden)sync(false)});
- function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===423){location.replace('/');return} if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var changed=pinSet!==!!payload.meta.pin_set; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set;pinLength=payload.meta.pin_length||0; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
- var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;if(tab==='Faith'){clear(content);renderFaith(true)}manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000); setInterval(function(){sync(false)},10000);
+ function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===423){location.replace('/');return} if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var scope=payload.meta.lock_scope==='advanced'?'advanced':'all';var changed=pinSet!==!!payload.meta.pin_set||(!settingsUnlocked&&scope!==lockScope);if(!settingsUnlocked)lockScope=scope; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set;pinLength=payload.meta.pin_length||0; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
+ var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section=lastPublic='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;if(tab==='Faith'){clear(content);renderFaith(true)}manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000);beginReminders(); setInterval(function(){sync(false)},10000);
 })();</script></body></html>'''
 
 
@@ -4800,7 +5145,7 @@ class Handler(BaseHTTPRequestHandler):
                 state = {n: results.get(n, dict(cache[n], state='stale') if n in cache else {'state': 'loading'}) for n in sources}
                 state['google']=google_view
                 state['todo']=dict(ms_view,sync_done=bool(config.get('sync_done')))
-                meta = {'pin_set': pin_configured(config), 'pin_length':config.get('pin_length',0), 'habits': json.loads(json.dumps(habits)), 'refresh_pending': bool(busy)}
+                meta = {'pin_set': pin_configured(config), 'pin_length':config.get('pin_length',0), 'lock_scope':config.get('lock_scope','all'), 'habits': json.loads(json.dumps(habits)), 'refresh_pending': bool(busy)}
             self._send_json({'data': state, 'meta': meta})
         else:
             self.send_error(404)
@@ -4827,7 +5172,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({'sleeping':True},423)
             return
         if self.path in ('/api/google','/api/search-place','/api/jewish-year'):
-            if self.path!='/api/jewish-year' and not valid_session(str(payload.get('token',''))):
+            if (self.path!='/api/jewish-year'
+                    and not (self.path=='/api/search-place' and config.get('lock_scope')=='advanced' and pin_configured(config))
+                    and not valid_session(str(payload.get('token','')))):
                 self._send_json(dict(ok=False,error='Unlock Settings again.'),403);return
             try:
                 result={'/api/google':google_settings,'/api/search-place':search_places,'/api/jewish-year':jewish_year}[self.path](payload)
@@ -4930,6 +5277,17 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/api/settings/lock':
                 sessions.pop(token,None); response={'ok':True}
             elif not valid_session(token): status=403
+            elif self.path == '/api/settings/access':
+                scope=payload.get('scope')
+                if scope not in ('all','advanced'):
+                    status=400;response=dict(ok=False,error='Unknown lock option.')
+                else:
+                    try:
+                        save_json(CONFIG,dict(config,lock_scope=scope))
+                        config['lock_scope']=scope
+                        response=dict(ok=True,scope=scope)
+                    except OSError:
+                        status=500;response=dict(ok=False,error='Could not save lock option.')
             elif self.path == '/api/calendars':
                 try:response=calendar_control(payload)
                 except ValueError as err:status=400;response=dict(ok=False,error=str(err))
