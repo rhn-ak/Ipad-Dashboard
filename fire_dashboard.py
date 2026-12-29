@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v14.3. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v14.4. Run with python fire_dashboard.py.
 Serves http://127.0.0.1:8080 and reuses ~/.fire_dashboard without migration.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -37,7 +37,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = '14.3'
+DASHBOARD_VERSION = '14.4'
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = Path('/sdcard/Download')
 ACTIVE_SCRIPT = Path.home() / 'fire_dashboard.py'
@@ -261,6 +261,7 @@ def validate_release(release,name):
 
 def stage_release(release,candidate):
         global update_started
+        remember_update('dashboard',candidate['version'],hashlib.sha256(release).hexdigest())
         _write_private(UPDATE_BACKUP, ACTIVE_SCRIPT.read_bytes())
         _write_private(UPDATE_PENDING, release)
         save_json(UPDATE_STATUS, {'state': 'installing', 'target': candidate['version'],
@@ -578,7 +579,7 @@ def csv_action(payload):
 def fetch(url):
     if sleeping.is_set():
         raise OSError('Bedtime mode')
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/14.3'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/14.4'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -1700,7 +1701,76 @@ PANEL_STAGE=ROOT/'panel_candidate.apk'
 PANEL_FILE=re.compile(r'Fire[_-]?Panel(?:[_. -]?v?([0-9]{1,6}(?:\.[0-9]{1,6}){0,3}))?\.apk', re.I)
 PANEL_TICKETS={}
 # One-time transfer for older viewers which do not have a native verifier.
-PANEL_BOOTSTRAP={'ec1afcc760f2b0d0a64b0746a358469a6964ca26129c6dabea5a755b4e2f9d72','1389ff6a84e83d0eb1fe6ab36c7a92bc310f17fe856a8bfe330f26dc641ba7e2','af4277a80bbc7cbc09c5d9176849b1510b1e826ec38b24e2f21ca84389497ec4','fa58ed660daf0c773657f3ec5afb52c8deeb2dc013a136ffd80947c45bcaa66e'}
+PANEL_BOOTSTRAP={'f55dbd7cbc98bc6bc1e6dbf0712fd0575981e50567a46db7454cc6d8fd08244c','ec1afcc760f2b0d0a64b0746a358469a6964ca26129c6dabea5a755b4e2f9d72','1389ff6a84e83d0eb1fe6ab36c7a92bc310f17fe856a8bfe330f26dc641ba7e2','af4277a80bbc7cbc09c5d9176849b1510b1e826ec38b24e2f21ca84389497ec4','fa58ed660daf0c773657f3ec5afb52c8deeb2dc013a136ffd80947c45bcaa66e'}
+
+
+# Keep the two newest verified downloads of each product. A matching name alone
+# never authorizes removal. Private staging and rollback files stay outside this scan.
+KNOWN_COPIES = {'5ebb565fd67d7edcf835ce2899f2553306e4b95ca342faa12af67c291c87e4bc': ['dashboard', '7'], 'f77e013bc8069f3134cf800a63a2e70a9cd99dfd3e014386ad95be3014477dc8': ['dashboard', '9'], '28170e361a3922afc5f2e7f02d2a1ebac30f1892d6e777703789ebe3febcedaf': ['dashboard', '10'], 'e8d89f517b91aa221a107f6361c882c96f8fc6ca52f2cd1cead704d3f5f54795': ['dashboard', '11'], '29f45d08cf15eec894c2081c8c59dc35eab04639beea9d4843c76f66647756f2': ['dashboard', '12'], 'b4a95a4bce4b7ca0d8ee7eb29e25c450aebfd99cec5b7402da6a88eed024e054': ['dashboard', '13'], '527d4dde520c8dfc9c85935e5b71e4c7651b23b6bc58d874d56996b2ff5758b5': ['dashboard', '14'], '335e7418451bf1bcf03554e5b3eeae919b26992d4247b8029c51f62452159646': ['dashboard', '14.1'], '6a3e30f13e97fcb82afe5e6b698b4011295e691954a32da2c18807faf312aa1d': ['dashboard', '14.2'], 'e95069312622cb90b8b5716fee7586cfc48ef83a8211841bf55ad3d103d275bb': ['dashboard', '14.3'], '4eb3a96201a63a4b6e2fc2f3f01e9d6d901dd31e57b6450e35abda292f8ee09f': ['panel', '13'], 'af4277a80bbc7cbc09c5d9176849b1510b1e826ec38b24e2f21ca84389497ec4': ['panel', '14'], 'fa58ed660daf0c773657f3ec5afb52c8deeb2dc013a136ffd80947c45bcaa66e': ['panel', '15'], '1389ff6a84e83d0eb1fe6ab36c7a92bc310f17fe856a8bfe330f26dc641ba7e2': ['panel', '16'], 'ec1afcc760f2b0d0a64b0746a358469a6964ca26129c6dabea5a755b4e2f9d72': ['panel', '17'], 'f55dbd7cbc98bc6bc1e6dbf0712fd0575981e50567a46db7454cc6d8fd08244c': ['panel', '18']}
+RECEIPTS = ROOT / 'verified_updates.json'
+cleanup_guard = threading.Lock()
+def remember_update(product,version,digest):
+    try:
+        with cleanup_guard:
+            history=read_json(RECEIPTS)
+            if not isinstance(history,dict):history={}
+            history[digest]=[product,str(version)]
+            _write_private(RECEIPTS,json.dumps(dict(list(history.items())[-100:])).encode())
+    except OSError:pass
+
+def trim_updates():
+    with cleanup_guard:
+        history=read_json(RECEIPTS)
+        trusted=dict(history if isinstance(history,dict) else {})
+        trusted.update(KNOWN_COPIES)
+        trusted[GH_HASH]=['dashboard',str(DASHBOARD_VERSION)]
+        groups={'panel':[],'dashboard':[]}
+        protected={Path(__file__).resolve(),ACTIVE_SCRIPT.resolve(),UPDATE_BACKUP.resolve(),UPDATE_PENDING.resolve()}
+        visited=set()
+        for folder in [DOWNLOADS,DOWNLOADS/'FileTransfer',DOWNLOADS/'filetransfer']:
+            try:
+                if DOWNLOADS.is_symlink() or folder.is_symlink() or not folder.is_dir():continue
+                directory=folder.stat()
+                identity=(directory.st_dev,directory.st_ino)
+                if identity in visited:continue
+                visited.add(identity)
+                paths=list(folder.iterdir())
+            except OSError:continue
+            for path in paths:
+                try:
+                    name=re.sub(r'\s*\([0-9]+\)(?=\.(?:apk|py)$)','',path.name,flags=re.I)
+                    product='dashboard' if UPDATE_NAME.fullmatch(name) else 'panel' if PANEL_FILE.fullmatch(name) else None
+                    if not product:continue
+                    meta=path.lstat()
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink!=1 or path.resolve() in protected:continue
+                    if not 0<meta.st_size<=(PANEL_MAX if product=='panel' else UPDATE_LIMIT):continue
+                    digest=hashlib.sha256()
+                    with path.open('rb') as f:
+                        if not os.path.samestat(meta,os.fstat(f.fileno())):continue
+                        for block in iter(lambda:f.read(131072),b''):digest.update(block)
+                    record=trusted.get(digest.hexdigest())
+                    if not record or record[0]!=product:continue
+                    key=version_key(record[1])
+                    if product=='dashboard' and (key!=version_key(UPDATE_NAME.fullmatch(name)[1]) or key>version_key(DASHBOARD_VERSION)):continue
+                    groups[product].append((key,meta.st_mtime_ns,path,meta))
+                except (OSError,TypeError,ValueError,IndexError):continue
+        for files in groups.values():
+            seen=set()
+            for key,_,path,meta in sorted(files,reverse=True):
+                if key not in seen and len(seen)<2:
+                    seen.add(key)
+                    continue
+                try:
+                    current=path.lstat()
+                    if (os.path.samestat(meta,current) and meta.st_size==current.st_size and
+                        meta.st_mtime_ns==current.st_mtime_ns and meta.st_ctime_ns==current.st_ctime_ns
+                        and current.st_nlink==1 and stat.S_ISREG(current.st_mode)):
+                        path.unlink()
+                except OSError:pass
+
+def schedule_cleanup():
+    if Path(__file__).resolve()==ACTIVE_SCRIPT.resolve() and not cleanup_guard.locked():
+        threading.Thread(target=trim_updates,daemon=True).start()
 
 
 def panel_manifest(body):
@@ -1839,7 +1909,7 @@ def panel_grant(payload):
             raise ValueError('Install the supplied Fire Panel V2 build first for native signature checks.')
         data=PANEL_STAGE.read_bytes()
         if hashlib.sha256(data).hexdigest()!=p['id']:raise ValueError('APK changed. Check GitHub again.')
-        file=DOWNLOADS/({17:'FirePanel_V2.2.apk',16:'FirePanel_V2.1.apk',15:'FirePanel_V2.apk',14:'FirePanel_V14.apk'}[p['build']])
+        file=DOWNLOADS/({18:'FirePanel_V3.apk',17:'FirePanel_V2.2.apk',16:'FirePanel_V2.1.apk',15:'FirePanel_V2.apk',14:'FirePanel_V14.apk'}[p['build']])
         try:
             if file.exists():
                 if file.is_symlink() or file.stat().st_size!=len(data) or file.read_bytes()!=data:
@@ -1847,6 +1917,7 @@ def panel_grant(payload):
             else:
                 with file.open('xb') as out:out.write(data)
         except OSError:raise ValueError('Allow Termux storage access, then try again.')
+        schedule_cleanup()
         return dict(ok=True,file=file.name)
     ticket=os.urandom(32).hex()
     PANEL_TICKETS.clear()
@@ -1983,6 +2054,7 @@ def gh_scan(c):
             c['message']=' '.join([message]+issues)
             save_json(GH_FILE,c)
             gh=c
+        schedule_cleanup()
     except Exception as e:
         if isinstance(e,HTTPError):
             reason={401:'GitHub authentication failed. Check your fine-grained token.',403:'GitHub denied the request. Check access or try again later.',404:'GitHub could not find this repository. Check the URL or add a read-only token for a private repository.',429:'GitHub rate limit reached. Try again later.'}.get(e.code,'GitHub returned HTTP '+str(e.code)+'.')
@@ -2975,6 +3047,21 @@ body.panel-integrated .nav-rail:after{bottom:0;height:15px}
  .panel-controls .panel-rows .option .note{margin-top:2px}
  .panel-controls .panel-hint{font-size:12px}
 }
+.power-links{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.power-link.btn{display:flex;align-items:center;text-align:left;gap:10px;padding:12px;background:#152337;border:1px solid #324968;color:#edf4ff}
+.power-link.btn:active{background:#28446a}
+.power-link b,.power-link small{display:block}.power-link small{font-weight:400;color:#adbed5;font-size:13px;margin-top:4px}
+.power-icon{color:#91e0c1;display:flex}.power-link:last-child .power-icon{color:#a9caff}
+.power-next{color:#a6b7cc;margin-left:auto;font-size:22px}
+.power-cover{position:fixed;inset:0;z-index:9100;background:rgba(3,8,15,.55);display:flex;align-items:flex-start;justify-content:flex-end;padding:14px}
+.power-sheet{padding:21px;background:#142033;border:1px solid #364c69;border-radius:20px;width:430px;max-width:100%;box-shadow:0 16px 45px #0006}
+.power-top,.power-readout{display:flex;align-items:center;gap:19px;font-size:19px}.power-top{justify-content:space-between}
+.power-readout{margin:18px 0}.power-sheet .note{font-size:14px;line-height:1.5;margin:5px 0 0;color:#b6c8df}
+.power-circle,.power-circle strong{width:94px;height:94px;border-radius:50%;display:grid;place-items:center;flex-shrink:0}
+.power-circle strong{width:80px;height:80px;background:#142033;font-size:24px}
+@media(max-height:520px){.power-link.btn{padding:9px}.power-link small{font-size:12px}}
+@media(max-width:540px){.power-links{grid-template-columns:1fr}}
+
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><div class="bar-pair"><button class="btn small" id="refreshBtn" aria-label="Refresh" title="Refresh"><span class="refresh-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></span><span id="refreshLabel" class="bar-word" aria-live="polite">Refresh</span></button><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg><span class="bar-word">Sleep</span></button></div></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
 <h2 id="bedTitle">Ready for sleep?</h2>
 <p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
@@ -4634,6 +4721,60 @@ window.openPanelSection=function(){
  section='App';tab='Settings';content.scrollTop=0;render();
  return true
 };
+function nativePower(){
+ try{return panelBridge&&panelBridge.powerInfo?JSON.parse(panelBridge.powerInfo()):null}catch(e){return null}
+}
+function batteryDetails(){
+ var info=nativePower();if(!info||typeof info.level!=='number')return;
+ var old=document.getElementById('powerDetails');if(old){old.remove();return}
+ var cover=add(document.body,'div',undefined,'power-cover');cover.id='powerDetails';
+ var card=add(cover,'section',undefined,'power-sheet');card.setAttribute('role','dialog');card.setAttribute('aria-label','Battery');
+ var top=add(card,'div',undefined,'power-top');add(top,'b','Battery');
+ function done(){cover.remove();clearTimeout(timeout)}
+ var timeout=setTimeout(done,15000);
+ button(top,'Close','btn small',done);
+ cover.onclick=function(e){if(e.target===cover)done()};
+ var row=add(card,'div',undefined,'power-readout');
+ var gauge=add(row,'div',undefined,'power-circle');
+ var level=Math.max(0,Math.min(100,info.level));
+ gauge.style.background='conic-gradient('+(level<=20?'#fac395':'#8ce5c5')+' '+level+'%,#2a3c51 0)';
+ add(gauge,'strong',info.level<0?'—':level+'%');
+ var text=add(row,'div');
+ add(text,'b',info.estimate==='Learning'?'Estimating time left':info.estimate);
+ add(text,'p',info.temperature>0?'Battery temperature · '+(info.temperature/10).toFixed(1)+' °C':'Temperature unavailable','note');
+ add(card,'p',info.estimate==='Learning'?'Allow at least 10 minutes and a 2% drop on battery.':'Manage reminders in Settings → App → Battery.','note')
+}
+if(panelBridge&&panelBridge.powerInfo){
+ var indicator=document.getElementById('battery');
+ indicator.setAttribute('role','button');indicator.setAttribute('tabindex','0');indicator.setAttribute('aria-label','Battery details');
+ indicator.onclick=batteryDetails;
+ indicator.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();batteryDetails()}};
+ document.addEventListener('visibilitychange',function(){var c=document.getElementById('powerDetails');if(c&&document.hidden)c.remove()});
+}
+function powerButtons(wrap){
+ if(!panelBridge||!panelBridge.powerPhotos)return;
+ var links=add(wrap,'div',undefined,'power-links');
+ function make(title,icon,isPhoto){
+   var b=button(links,undefined,'btn power-link',function(){
+     if(settingsUnlocked&&tab==='Settings'&&section==='App')panelBridge.powerPhotos(isPhoto)
+   });
+   b.setAttribute('aria-label',title);
+   var item=add(b,'span',undefined,'power-icon');
+   item.innerHTML='<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">'+icon+'</svg>';
+   var label=add(b,'span');add(label,'b',title);var hint=add(label,'small');
+   add(b,'span','›','power-next');return hint
+ }
+ var battery=make('Battery','<rect x="2" y="6" width="17" height="12" rx="3"/><path d="M22 10v4M6 10v4m4-4v4m4-4v4"/>',false);
+ var photos=make('Photos','<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="m4 18 5-4 3 2 4-5 5 5"/>',true);
+ window.refreshPowerCards=function(){
+  if(!document.body.contains(wrap)||!settingsUnlocked)return;
+  var i=nativePower()||{};
+  battery.textContent=(i.temperature>0?(i.temperature/10).toFixed(1)+' °C · ':'')+'Reminders';
+  photos.textContent=i.count?i.count+' photos · '+(i.photos?'On':'Off'):'Set up memories'
+ };
+ window.refreshPowerCards()
+}
+
 function appSettings(box){
  var inPanel=!!panelBridge,ready=!!(inPanel&&panelBridge.appSettings&&panelBridge.userGuide);
  var wrap=add(box,'div',undefined,'panel-controls');
@@ -4643,7 +4784,7 @@ function appSettings(box){
  var version='';
  try{version=inPanel&&panelBridge.panelVersion?' '+panelBridge.panelVersion():''}catch(e){}
  add(identity,'strong','Fire Panel'+version);
- add(identity,'span',ready?'Connected to this tablet':inPanel?'Update to Fire Panel 2.2':'Browser preview');
+ add(identity,'span',ready?'Connected to this tablet':inPanel?'Update to Fire Panel 3':'Browser preview');
  var tip=add(wrap,'p','','note');
  function command(name){
    if(!settingsUnlocked||tab!=='Settings'||section!=='App')return;
@@ -4654,8 +4795,9 @@ function appSettings(box){
    launch.setAttribute('aria-label','Open app settings');
    tip.textContent='Change the URL, camera, display and boot options. Fire Panel may ask for its code.'
  }else{
-   tip.textContent=inPanel?'Use the floating gear in this version. Install Fire Panel 2.2 from Updates to open settings here.':'Open this dashboard in Fire Panel 2.2 on your tablet for native settings and the offline guide.'
+   tip.textContent=inPanel?'Use the floating gear in this version. Install Fire Panel 3 from Updates to open settings here.':'Open this dashboard in Fire Panel 3 on your tablet for native settings and the offline guide.'
  }
+ powerButtons(wrap);
  var list=add(wrap,'div',undefined,'panel-rows');
  if(inPanel&&panelBridge.motionSettings&&panelBridge.motionEnabled)motionSettings(list);
  if(ready&&panelBridge.wakePrompt){
@@ -4663,6 +4805,7 @@ function appSettings(box){
    var value=add(row,'span','','panel-flag');
    window.refreshPanelInfo=function(){
      if(!document.body.contains(box)||!settingsUnlocked)return;
+     if(window.refreshPowerCards)window.refreshPowerCards();
      try{var v=panelBridge.wakePrompt();value.textContent=v==='off'?'Off':v+' seconds'}catch(e){value.textContent='Unavailable'}
    };
    window.refreshPanelInfo();
@@ -4675,7 +4818,7 @@ function appSettings(box){
  else{
    var fallback=add(wrap,'details',undefined,'panel-inline');
    add(fallback,'summary','Integration instructions');
-   add(fallback,'p','Set Dashboard URL in Fire Panel to your site. Place these links in its settings menu, then test them in Fire Panel 2.2.','note');
+   add(fallback,'p','Set Dashboard URL in Fire Panel to your site. Place these links in its settings menu, then test them in Fire Panel 3.','note');
    add(fallback,'pre','<a href="firepanel://settings">App settings</a>\n<a href="firepanel://guide">User guide</a>');
    add(fallback,'p','To hide the floating gear, add this tag to the page head.','note');
    add(fallback,'pre','<meta name="firepanel-settings" content="integrated">')
@@ -4699,7 +4842,7 @@ function gitSettings(pane){
  var check=button(header,'Check for updates now','btn primary',function(){request(dirty?'savecheck':'check')});
  var releases=add(wrap,'div',undefined,'release-pair');
  var dash=add(releases,'div',undefined,'release-line'), dashText=add(dash,'div');
- add(dashText,'strong','Dashboard · v14.3');
+ add(dashText,'strong','Dashboard · v14.4');
  var status=add(dashText,'div','','gh-status');status.setAttribute('role','status');
  var install=button(dash,'Review','btn',function(){
    if(install.textContent==='Confirm install')request('install');else{install.textContent='Confirm install';status.textContent='Install '+stage.label+'? This file will run with Termux permissions.'}
@@ -4726,7 +4869,7 @@ function gitSettings(pane){
    if(panel){
      var size=(panel.size/1048576).toFixed(1)+' MB';
      note=ready?'v'+panel.version+' · '+panel.label+' · '+size:'Up to date · build '+build;
-     if(!build&&panel.build<14)note='Earlier build on GitHub. Upload FirePanel_V2.2.apk to enable app updates.';
+     if(!build&&panel.build<14)note='Earlier build on GitHub. Upload FirePanel_V3.apk to enable app updates.';
      if(ready&&!nativeInstall)note+=panel.bootstrap?' · Open the saved APK once to enable in-app updates.':' · Install Fire Panel V2 first.';
      if(panelIssue)note+=' · '+panelIssue
    }
@@ -4765,7 +4908,7 @@ function gitSettings(pane){
  var forget=add(forgetLine,'input');forget.type='checkbox';
  add(forgetLine,'span','Remove saved token');
  var resolved=add(access,'p','','note');
- add(access,'p','Attach FirePanel.apk or FirePanel_V2.2.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch.','note');
+ add(access,'p','Attach FirePanel.apk or FirePanel_V3.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch. Cleanup keeps the two newest verified downloads per product in Downloads and FileTransfer.','note');
  add(access,'p','For private repositories, use a fine-grained token limited to this repository with Contents set to Read-only. It stays in private Termux storage.','note');
  var row=add(wrap,'div',undefined,'gh-end');
  var hint=add(row,'div',undefined,'note');
@@ -5002,7 +5145,7 @@ function renderSettings(){
  add(pinCard,'p','Automatically check the PIN after the last digit. The PIN length is learned on the first successful unlock.','note');
  option(pinCard,'Lock after','lockAfter',[['60','1 min'],['120','2 min'],['300','5 min']]);
  sub(pinCard,'Change PIN');
- var updatesPane=pane('Updates','Fire Dashboard v14.3 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
+ var updatesPane=pane('Updates','Fire Dashboard v14.4 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  faithSettings(pane('Faith','Choose the tradition and daily practices you want to see.'));
  connections141(integrations);completionSettings(integrations);
@@ -5018,7 +5161,7 @@ function renderSettings(){
  window.addEventListener('pageshow',function(e){if(e.persisted)location.reload()});
  document.addEventListener('visibilitychange',function(){if(!document.hidden)sync(false)});
  function sync(force,done){if(manualBusy&&!done)return;var xhr=new XMLHttpRequest(); xhr.open('GET','/api/state'+(done?'?refresh=1&t='+Date.now():force?('?t='+(Date.now())):''));xhr.timeout=45000; xhr.onload=function(){ if(xhr.status===423){location.replace('/');return} if(xhr.status===200){ try{ var payload=JSON.parse(xhr.responseText); var text=JSON.stringify(payload); if(text!==previous || force){ previous=text; data=payload.data||{}; var scope=payload.meta.lock_scope==='advanced'?'advanced':'all';var changed=pinSet!==!!payload.meta.pin_set||(!settingsUnlocked&&scope!==lockScope);if(!settingsUnlocked)lockScope=scope; var firstHabits=!habitState.start;var habitsChanged=JSON.stringify(habitState)!==JSON.stringify(payload.meta.habits||habitState);if(!habitBusy)habitState=payload.meta.habits||habitState; pinSet=!!payload.meta.pin_set;pinLength=payload.meta.pin_length||0; syncText(); if((tab!=='Settings'&&tab!=='Tracker')||changed||(tab==='Tracker'&&firstHabits)||(tab==='Tracker'&&habitsChanged&&!habitBusy&&!trackerDirty&&document.activeElement.tagName!=='INPUT'&&document.activeElement.tagName!=='TEXTAREA'))renderQuiet(); } if(done)done(!payload.meta.refresh_pending&&Object.keys(payload.data||{}).every(function(k){return ['ok','unconfigured','not_configured','missing'].indexOf(payload.data[k].state)>=0;})); }catch(e){if(done)done(false)} }else if(done)done(false); };xhr.onerror=xhr.ontimeout=function(){if(done)done(false)}; xhr.send() }
- var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section=lastPublic='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;if(tab==='Faith'){clear(content);renderFaith(true)}manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000);beginReminders(); setInterval(function(){sync(false)},10000);
+ var browserBattery=false;function showBattery(level,charging){var known=typeof level==='number'&&isFinite(level)&&level>=0&&level<=100;var fill=document.getElementById('batteryFill');fill.style.width=(known?level:0)+'%';fill.style.background=known&&level<=15?'#ff9299':'#82e4b3';document.getElementById('batteryText').textContent=(known?Math.round(level)+'%':'—%')+(charging===true?' ⚡':'');document.getElementById('battery').title=known?(charging===true?'Charging':'Battery level'):'Battery reading unavailable'}function batteryPoll(){var panel=nativePower();if(panel&&panel.level>=0){browserBattery=true;showBattery(panel.level,panel.plugged);if(window.refreshPowerCards)window.refreshPowerCards();return}if(browserBattery)return;var x=new XMLHttpRequest();x.open('GET','/api/battery');x.onload=function(){try{var b=JSON.parse(x.responseText);if(!browserBattery)showBattery(b.level,b.charging)}catch(e){}};x.send()}if(!(panelBridge&&panelBridge.powerInfo)&&navigator.getBattery){try{navigator.getBattery().then(function(b){function read(){if(typeof b.level==='number'&&isFinite(b.level)){browserBattery=true;showBattery(b.level*100,b.charging)}}read();b.addEventListener('levelchange',read);b.addEventListener('chargingchange',read)},batteryPoll)}catch(e){batteryPoll()}}batteryPoll();setInterval(batteryPoll,60000);document.getElementById('settingsBtn').onclick=function(){if(tab==='Settings'){lockSettings(false);tab='Home'}else{fromTab=tab;tab='Settings';section=lastPublic='Display'}content.scrollTop=0;render()};var refreshTimer;document.getElementById('refreshBtn').onclick=function(){if(manualBusy)return;if(tab==='Faith'){clear(content);renderFaith(true)}manualBusy=true;clearTimeout(refreshTimer);var b=this,l=document.getElementById('refreshLabel');b.disabled=true;b.className='btn small refreshing';l.textContent='Syncing…';var started=Date.now();if(tab==='Calendar')monthRequest(true);if(tab==='Weather'){loadMap(true);renderQuiet()}batteryPoll();sync(true,function(ok){setTimeout(function(){manualBusy=false;b.disabled=false;b.className='btn small '+(ok?'refresh-ok':'refresh-error');l.textContent=ok?'Updated':'Check sync';refreshTimer=setTimeout(function(){b.className='btn small';l.textContent='Refresh'},2500)},Math.max(0,500-(Date.now()-started)))})}; document.getElementById('updateBadge').onclick=openUpdates;if(tabs.indexOf(pref.startup)>=0)tab=pref.startup;if(tab==='Weather')enterWeather();applyPrefs();tick(); render(); checkUpdate();setInterval(checkUpdate,30000); sync(true);setTimeout(function(){sync(false)},2000);setInterval(function(){if(tab==='Weather')loadMap(false)},60000); setInterval(tick,1000);beginReminders(); setInterval(function(){sync(false)},10000);
 })();</script></body></html>'''
 
 
@@ -5350,5 +5493,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     with ThreadingHTTPServer(('127.0.0.1', 8080), Handler) as server:
         print(f'Fire Dashboard v{DASHBOARD_VERSION} running at http://127.0.0.1:8080', flush=True)
+        cleanup_timer=threading.Timer(18,schedule_cleanup)
+        cleanup_timer.daemon=True
+        cleanup_timer.start()
         threading.Thread(target=gh_watch,args=(server,),daemon=True).start()
         server.serve_forever()
