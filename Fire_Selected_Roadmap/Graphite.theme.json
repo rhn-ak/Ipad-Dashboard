@@ -1,0 +1,21 @@
+{
+  "name": "Graphite",
+  "colors": {
+    "bg": "#0b0c10",
+    "panel": "#17191f",
+    "panel2": "#242832",
+    "line": "#3a414d",
+    "text": "#ffffff",
+    "muted": "#c0c8d4",
+    "blue": "#9bc3ff",
+    "blue2": "#234c83",
+    "good": "#82e4b3",
+    "warn": "#ffcf70",
+    "danger": "#ff9299",
+    "header": "#101217",
+    "rail": "#111318",
+    "tile": "#1b1e25",
+    "accent": "#305681",
+    "outline": "#658bb8"
+  }
+}
