@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire tablet dashboard v15. Run with python fire_dashboard.py.
+"""Local Fire tablet dashboard v16. Run with python fire_dashboard.py.
 The standalone server uses port 8080. Fire Panel manages its private copy on port 8787.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -42,7 +42,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = 15
+DASHBOARD_VERSION = 16
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = ROOT/'downloads' if IN_PANEL else Path('/sdcard/Download')
 if IN_PANEL:DOWNLOADS.mkdir(exist_ok=True)
@@ -295,19 +295,101 @@ def stage_release(release,candidate):
 
 
 
+# The Android and standalone hosts share this document interface.
+# The raw Android encryption key never leaves Android Keystore.
+import base64
+import secrets
+
+class LocalVault:
+    def __init__(self):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        self.path=ROOT/'FireUser.vault'
+        keyfile=ROOT.parent/'.fire-dashboard.key'
+        if not keyfile.exists():
+            if self.path.exists():raise RuntimeError('The vault key is missing. Restore your existing key before opening this profile.')
+            with os.fdopen(os.open(keyfile,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:
+                f.write(AESGCM.generate_key(bit_length=256));f.flush();os.fsync(f.fileno())
+        if keyfile.is_symlink() or keyfile.stat().st_mode & 0o077:raise PermissionError('Check vault key permissions.')
+        self.cipher=AESGCM(keyfile.read_bytes())
+        self.values=self.load() if self.path.is_file() else {}
+        self.guard=threading.RLock()
+    def load(self):
+        data=self.path.read_bytes()
+        if data[:4]!=b'FPV1':raise RuntimeError('Unknown vault format')
+        return json.loads(self.cipher.decrypt(data[4:16],data[16:],b'FireUser.v1'))
+    def read(self,name):
+        with self.guard:return self.values.get(name)
+    def write(self,name,value):
+        self._commit({name:value})
+    def _commit(self,updates):
+        with self.guard:
+            new=self.values.copy()
+            for name,value in updates.items():
+                if value is None:new.pop(name,None)
+                else:new[name]=value
+            nonce=secrets.token_bytes(12)
+            record=self.cipher.encrypt(nonce,json.dumps(new,ensure_ascii=False).encode(),b'FireUser.v1')
+            _write_private(self.path,b'FPV1'+nonce+record)
+            if self.load()!=new:raise IOError('Could not verify the new vault')
+            self.values=new
+    def batch(self,raw):
+        self._commit(json.loads(raw))
+    def remove(self,name):self.write(name,None)
+
+def open_store():
+    if IN_PANEL:
+        try:
+            from java import jclass
+        except ImportError:
+            if sys.platform=='android' or hasattr(sys,'getandroidapilevel') or 'ANDROID_ROOT' in os.environ:raise
+        else:
+            return jclass('local.fire.panel.UserVault')
+    return LocalVault()
+vault=open_store()
+# Installer state, public software release metadata and verification receipts contain no account details.
+PLAIN={UPDATE_STATUS.name,'verified_updates.json','fire_releases.json'}
+PRIVATE={'config.json','habits.json','before_csv.json','todo_account.json','google_tasks.json','fire_device.json','github.json',
+         'calendar_months.json','cache.json','faith_cache.json','weather_regions.json','view.json'}
+VIEW_FILE=ROOT/'view.json'
+VIEW_KEYS={'fire_theme','fire_display_v7','fire_prayers_v1','fire_done_v1','fire_notice_v1','fire_cities_v1'}
+VIEW_NONCE=secrets.token_hex(24)
+view_lock=threading.Lock()
+def migrate_private():
+    for path in ROOT.glob('*.json'):
+        if path.name not in PRIVATE and not path.name.startswith('hebcal-'):continue
+        if path.is_symlink() or not path.is_file():raise IOError('Untrusted settings file')
+        raw=path.read_text('utf-8')
+        json.loads(raw)
+        previous=vault.read(path.name)
+        if previous is None:vault.write(path.name,raw)
+        if str(vault.read(path.name))!=raw:
+            raise RuntimeError('Existing data differs from its encrypted copy. No file was overwritten.')
+        path.unlink()
+migrate_private()
+
 def read_json(path):
-    try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
-        return {}
+    if path.name not in PLAIN:
+        value=vault.read(path.name)
+        return {} if value is None else json.loads(str(value))
+    try:return json.loads(path.read_text())
+    except (OSError,ValueError):return {}
 
+def save_json(path,data):
+    raw=json.dumps(data,ensure_ascii=False,separators=(',',':'))
+    if path.name in PLAIN:_write_private(path,raw.encode())
+    else:vault.write(path.name,raw)
 
-def save_json(path, data):
-    tmp = path.with_suffix('.tmp')
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
+def save_view(payload):
+    values=payload.get('values')
+    if payload.get('nonce')!=VIEW_NONCE or not isinstance(values,dict) or not set(values)<=VIEW_KEYS:return False
+    with view_lock:
+        previous=read_json(VIEW_FILE)
+        for key,value in values.items():
+            if not isinstance(value,str) or len(value)>1024*1024:return False
+            if key!='fire_theme':json.loads(value)
+            if not payload.get('migration') or key not in previous:previous[key]=value
+        save_json(VIEW_FILE,previous)
+    return True
 
 
 def pin_configured(cfg):
@@ -590,7 +672,7 @@ def csv_action(payload):
 def fetch(url):
     if sleeping.is_set():
         raise OSError('Bedtime mode')
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/15'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/16'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -1218,8 +1300,7 @@ def ms_command(payload, session):
     if action=='status':
         return ms_info()
     if action=='disconnect':
-        if MS_FILE.exists():
-            MS_FILE.unlink()
+        vault.remove(MS_FILE.name)
         ms_account.clear()
         ms_bearer.clear()
         ms_flow.clear()
@@ -1369,7 +1450,7 @@ def google_settings(p):
     with google_lock:
         action=p.get('action')
         if action=='disconnect':
-            GFILE.unlink(missing_ok=True)
+            vault.remove(GFILE.name)
             google_account.clear();google_flow.clear()
             google_view={'state':'unconfigured'}
         elif action=='start':
@@ -1607,7 +1688,7 @@ GH_DEFAULT = dict(repo='rhn-ak/Ipad-Dashboard',branch='',path='',mode='notify',m
 gh = dict(GH_DEFAULT, **read_json(GH_FILE))
 if not gh.get('repo'):
     gh=GH_DEFAULT.copy()
-elif GH_FILE.exists() and 'channel' not in read_json(GH_FILE):
+elif vault.read(GH_FILE.name) is not None and 'channel' not in read_json(GH_FILE):
     # Upgrade an existing V12 dual-source configuration without enabling new permissions.
     gh.update(channel='both',pending=None,checked=0,seen={})
 
@@ -3141,6 +3222,10 @@ body,.pin-screen,.notice-full{background:var(--bg);color:var(--text)}
 .fp-live.fail{color:var(--danger)}
 .panel-controls .fp-library .note{line-height:1.5;margin:10px 0}
 #folderButton{margin:6px}@media(max-width:760px){.setting-menu{grid-template-columns:repeat(3,minmax(0,1fr))}.fp-desk{padding:12px}}
+
+h3.subhead.fp-heading{display:flex;align-items:center;gap:10px;margin:20px 0 5px;color:var(--text);font-size:17px;letter-spacing:0;text-transform:none}
+.fp-heading i{display:grid;place-items:center;flex:none;background:var(--blue2);border-radius:11px;width:34px;height:34px;color:var(--blue)}
+.fp-heading svg{width:20px;height:20px}
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><div class="bar-pair"><button class="btn small" id="refreshBtn" aria-label="Refresh" title="Refresh"><span class="refresh-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></span><span id="refreshLabel" class="bar-word" aria-live="polite">Refresh</span></button><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg><span class="bar-word">Sleep</span></button></div></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
 <h2 id="bedTitle">Ready for sleep?</h2>
 <p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
@@ -3149,13 +3234,48 @@ body,.pin-screen,.notice-full{background:var(--bg);color:var(--text)}
 </section></div><script>
 (function(){
 var tabs=['Home','Calendar','Timeline','Weather','Trello','Tracker','AI'];
-if(location.port==='8787'&&window.FirePanel&&window.FirePanel.takeDisplay){
- try{
-  var restored=JSON.parse(window.FirePanel.takeDisplay()||'{}');
-  Object.keys(restored).forEach(function(k){if(/^fire_[a-z0-9_]+$/.test(k))localStorage.setItem(k,restored[k])});
-  if(window.FirePanel.displaySaved&&Object.keys(restored).length)window.FirePanel.displaySaved()
- }catch(e){}
-}
+var viewMemory=/*PROFILE_DATA*/{},viewNonce=/*PROFILE_TOKEN*/'';
+var profileStore=(function(){
+ var allowed=['fire_theme','fire_display_v7','fire_cities_v1','fire_prayers_v1','fire_done_v1','fire_notice_v1'];
+ var queue=[],sending=false;
+ function persist(values,migration){
+  queue.push({nonce:viewNonce,values:values,migration:migration});pump()
+ }
+ function pump(){
+  if(sending||!queue.length)return;
+  sending=true;
+  var item=queue[0];
+  saveJson('/api/profile',item,function(r){
+   sending=false;
+   if(!r.ok){
+    var note=document.getElementById('prefNote');
+    if(note){note.textContent='Waiting to save encrypted preferences.';note.className='error'}
+    setTimeout(pump,4000);return
+   }
+   if(item.migration){
+    allowed.forEach(function(k){try{window.localStorage.removeItem(k)}catch(e){}});
+    if(window.FirePanel&&window.FirePanel.displaySaved)window.FirePanel.displaySaved()
+   }
+   queue.shift();pump()
+  })
+ }
+ var legacy={},copied={},needed=false;
+ try{if(location.port==='8787'&&window.FirePanel&&window.FirePanel.takeDisplay)copied=JSON.parse(window.FirePanel.takeDisplay()||'{}')}catch(e){}
+ allowed.forEach(function(k){
+  var v=null;try{v=window.localStorage.getItem(k)}catch(e){}
+  if(copied[k])v=copied[k];
+  if(typeof v!=='string')return;
+  needed=true;
+  if(viewMemory[k]!==undefined)return;
+  try{if(k!=='fire_theme')JSON.parse(v);legacy[k]=v;viewMemory[k]=v}catch(e){}
+ });
+ if(needed)persist(legacy,true);
+ return {getItem:function(k){return viewMemory[k]||null},setItem:function(k,v){
+   if(allowed.indexOf(k)<0)return;
+   viewMemory[k]=String(v);var update={};update[k]=String(v);persist(update,false)
+ }}
+})();
+
 var dashboardThemes=/*THEME_OPTIONS*/{};
 function applyTheme(name){
  if(!Object.prototype.hasOwnProperty.call(dashboardThemes,name))name='Graphite';
@@ -3175,10 +3295,10 @@ function themePicker(box){
  menu.value=document.documentElement.getAttribute('data-theme')||'Graphite';
  menu.onchange=function(){
    applyTheme(this.value);
-   try{localStorage.setItem('fire_theme',this.value)}catch(e){}
+   try{profileStore.setItem('fire_theme',this.value)}catch(e){}
  };
 }
-try{applyTheme(localStorage.getItem('fire_theme'))}catch(e){applyTheme('Graphite')}
+try{applyTheme(profileStore.getItem('fire_theme'))}catch(e){applyTheme('Graphite')}
 
 var tab='Home';
 var data={};
@@ -3230,13 +3350,23 @@ var pinSet=false,pinLength=0;
 var content=document.getElementById('content');
 var nav=document.getElementById('tabs');
 function el(tag,text,cls){var x=document.createElement(tag);if(text!==undefined)x.textContent=text;if(cls)x.className=cls;return x}
-function add(parent,tag,text,cls){var x=el(tag,text,cls);parent.appendChild(x);return x}
+function add(parent,tag,text,cls){
+ var x=el(tag,text,cls);
+ if(cls==='subhead'&&tag==='h3'){
+   x.className+=' fp-heading';x.textContent='';
+   var mark=el('i');mark.innerHTML=symbol(text==='Today’s tasks'?'Tracker':text==='Google Calendars'?'Calendar':text==='Add photos'?'Photos':'Settings');
+   x.appendChild(mark);x.appendChild(el('span',text))
+ }
+ parent.appendChild(x);return x
+}
 function clear(node){while(node.firstChild)node.removeChild(node.firstChild)}
 function card(parent,title,cls){var c=add(parent,'section',undefined,'card '+(cls||'')); if(title)add(c,'h2',title); return c}
 function syncText(){var note=document.getElementById('syncNote');var c=data.calendar||{};var t=data.trello||{};var stamp=t.updated||c.updated||'';note.textContent=stamp?('Updated '+stamp):'';}
 function statusMessage(container,d,type){var s=(d||{}).state;var map={unconfigured:'Not connected yet.',loading:'Checking…',dependency:'Calendar packages are missing.',error:'Could not refresh right now.',stale:'Showing cached information.'};if(map[s])add(container,'p',map[s],'empty');return s==='ok'||s==='stale'}
 function symbol(name){
  var shapes={
+ Photos:'<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1.5"/><path d="m4 17 4-4 3 3 4-5 6 6"/>',
+ Thermometer:'<path d="M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0M12 9v9M18 5h3m-3 4h2"/><circle cx="12" cy="18" r="1"/>',
  Advanced:'<rect x="2" y="3" width="20" height="14" rx="3"/><path d="M8 21h8m-4-4v4M7 10h10m-3-3 3 3-3 3"/>',
  App:'<rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 8h7v5H6zM16 8h2m-2 4h2M6 16h12"/>',
  Home:'<path d="M3 10 12 3l9 7v11h-6v-7H9v7H3Z"/>',
@@ -3274,12 +3404,12 @@ function eventColor(e,i){var colors=[['#9bc3ff','#294a72'],['#82e4b3','#28513f']
 // Preferences stay in this browser. The PIN and all connections stay on the server.
 var defaults={reminder:'off',reminderMinutes:'30',ishaEnd:'middle',autoPIN:'on',taskSource:'both',trelloToday:'show',church:'catholic',orthoDate:'modern',jewish:'orthodox',region:'diaspora',otherFaith:'hide',barStyle:'both',faith:'off',faithCity:'Muscat',asr:'standard',method:'3',shema:'',nightfall:'tzeit85deg',testament:'both',bible:'web',prayer0:'07:00',prayer1:'12:00',prayer2:'19:00',clock:'auto',layout:'wide',motion:'on',temp:'C',wind:'km/h',radius:'500',layer:'rain',hours:'show',battery:'show',startup:'Home',dateStyle:'long',navStyle:'full',marks:'show',agenda:'relaxed',forecast:'0',values:'hide',intensity:'normal',lockAfter:'300'};
 var pref={}, section='Display';
-try{pref=JSON.parse(localStorage.getItem('fire_display_v7')||'{}')||{}}catch(e){}
+try{pref=JSON.parse(profileStore.getItem('fire_display_v7')||'{}')||{}}catch(e){}
 Object.keys(defaults).forEach(function(k){if(typeof pref[k]!=='string')pref[k]=defaults[k]});
 var faithLabels={islam:'Islam',christianity:'Christianity',judaism:'Judaism'};
 var faithRows={islam:['Fajr','Dhuhr','Asr','Maghrib','Isha'],christianity:['Morning prayer','Midday prayer','Evening prayer'],judaism:['Shacharit','Mincha','Maariv']};
 var faithOffset=0,faithStore={},faithPending={},prayerLog={},doneLog={},taskPending={};
-try{prayerLog=JSON.parse(localStorage.getItem('fire_prayers_v1')||'{}')||{};doneLog=JSON.parse(localStorage.getItem('fire_done_v1')||'{}')||{}}catch(e){}
+try{prayerLog=JSON.parse(profileStore.getItem('fire_prayers_v1')||'{}')||{};doneLog=JSON.parse(profileStore.getItem('fire_done_v1')||'{}')||{}}catch(e){}
 var schools={standard:'Standard',hanafi:'Hanafi',shafii:'Shafi‘i',maliki:'Maliki',hanbali:'Hanbali'};
 var churches={catholic:'Catholic',protestant:'Protestant',anglican:'Anglican',orthodox:'Eastern Orthodox'};
 var movements={orthodox:'Orthodox',conservative:'Conservative',reform:'Reform',reconstructionist:'Reconstructionist'};
@@ -3308,7 +3438,7 @@ function locationPicker(box){
  var row=add(area,'div',undefined,'city-picker'),select=add(row,'select');
  select.setAttribute('aria-label','Prayer location');
  var places=[],recent=[];
- try{recent=JSON.parse(localStorage.getItem('fire_cities_v1')||'[]')}catch(e){}
+ try{recent=JSON.parse(profileStore.getItem('fire_cities_v1')||'[]')}catch(e){}
  var gps=button(row,'Use device','btn',function(){
    if(!navigator.geolocation){fallback();return}
    gps.disabled=true;hint.textContent='Waiting for location permission…';
@@ -3352,7 +3482,7 @@ function locationPicker(box){
    pref.place=v;pref.faithCity=v.name;faithOffset=0;saveView();clear(matches);q.value='';other.open=false;
    if(v.area){
      recent=[v].concat(recent.filter(function(p){return p.name!==v.name||p.zone!==v.zone})).slice(0,5);
-     try{localStorage.setItem('fire_cities_v1',JSON.stringify(recent))}catch(e){}
+     try{profileStore.setItem('fire_cities_v1',JSON.stringify(recent))}catch(e){}
    }
    draw();hint.textContent='Saved · '+v.name
  }
@@ -3485,7 +3615,7 @@ function faithTabs(){
 }
 function saveView(){
  var note=document.getElementById('prefNote');
- try{localStorage.setItem('fire_display_v7',JSON.stringify(pref));if(note){note.textContent='Saved on this browser';note.className='success'}}
+ try{profileStore.setItem('fire_display_v7',JSON.stringify(pref));if(note){note.textContent='Saved on this device';note.className='success'}}
  catch(e){if(note){note.textContent='Storage unavailable · Changes last until reload';note.className='error'}}
 }
 function faithProfile(box,title,key,options,fields,draw){
@@ -3627,7 +3757,7 @@ function renderFaith(force){
      if(future||day>faithDate(0))return;
      if(checked[name])delete checked[name];else checked[name]=true;
      prayerLog[prayerKey(day)]=checked;
-     try{localStorage.setItem('fire_prayers_v1',JSON.stringify(prayerLog))}catch(e){alert('Check-in saved in memory only. Browser storage is unavailable.')}
+     try{profileStore.setItem('fire_prayers_v1',JSON.stringify(prayerLog))}catch(e){alert('Check-in saved in memory only. Browser storage is unavailable.')}
      renderQuiet()
    });
    row.disabled=future;row.setAttribute('aria-pressed',String(marked));var ico=add(row,'span',undefined,'prayer-icon');
@@ -3685,7 +3815,7 @@ function tapRow(parent,cls,type,item,day){
      if(value)doneLog[id]=true;else delete doneLog[id];
      var cutoff=dateKey(shift(new Date(),-120));
      Object.keys(doneLog).forEach(function(k){if(k.slice(0,10)<cutoff)delete doneLog[k]});
-     try{localStorage.setItem('fire_done_v1',JSON.stringify(doneLog))}catch(e){alert('Saved in memory only. Browser storage is unavailable.')}
+     try{profileStore.setItem('fire_done_v1',JSON.stringify(doneLog))}catch(e){alert('Saved in memory only. Browser storage is unavailable.')}
      paint();if(type==='schedule'&&tab==='Home')renderQuiet()
    }
  });
@@ -3718,7 +3848,7 @@ function completionSettings(box){
 faithTabs();
 // Reminders run only in the live page. The separate bedtime page has no scheduler.
 var notice=null,noticeTimer=0,noticeQueue=0,lastInput=Date.now(),lastNotice={},lastNoticeMinute='';
-try{lastNotice=JSON.parse(localStorage.getItem('fire_notice_v1')||'{}')||{}}catch(e){}
+try{lastNotice=JSON.parse(profileStore.getItem('fire_notice_v1')||'{}')||{}}catch(e){}
 function reminderSettings(parent,k){
  var box=add(parent,'div',undefined,'reminder-settings'),line=add(box,'div',undefined,'option');
  add(line,'strong','Prayer reminders');
@@ -3789,7 +3919,7 @@ function hideReminder(seen){
  if(seen&&!n.preview){
     lastNotice[n.id]=Date.now();
     Object.keys(lastNotice).forEach(function(id){if(Date.now()-lastNotice[id]>4*86400000)delete lastNotice[id]});
-    try{localStorage.setItem('fire_notice_v1',JSON.stringify(lastNotice))}catch(e){}
+    try{profileStore.setItem('fire_notice_v1',JSON.stringify(lastNotice))}catch(e){}
  }
  if(n.focus&&document.body.contains(n.focus)&&n.focus!==document.body)n.focus.focus()
 }
@@ -3814,7 +3944,7 @@ function showReminder(n){
  var dismiss=button(actions,n.preview?'Close preview':'Dismiss','notice-close',function(){hideReminder(true)});
  if(!n.preview)button(actions,'Mark prayed','notice-done',function(){
    var key=prayerKey(n.day);if(!prayerLog[key])prayerLog[key]={};prayerLog[key][n.name]=true;
-   try{localStorage.setItem('fire_prayers_v1',JSON.stringify(prayerLog))}catch(e){alert('Saved only until reload. Browser storage is unavailable.')}
+   try{profileStore.setItem('fire_prayers_v1',JSON.stringify(prayerLog))}catch(e){alert('Saved only until reload. Browser storage is unavailable.')}
    hideReminder(true);if(tab==='Faith')renderQuiet()
  });
  if(full){
@@ -4681,7 +4811,7 @@ function option(box,label,key,options){
    if(key==='layer')layer=v;
    applyPrefs();tick();
    var note=document.getElementById('prefNote');
-   try{localStorage.setItem('fire_display_v7',JSON.stringify(pref));note.textContent='Saved on this browser';note.className='success'}
+   try{profileStore.setItem('fire_display_v7',JSON.stringify(pref));note.textContent='Saved on this device';note.className='success'}
    catch(e){note.textContent='Storage unavailable · Changes last until reload';note.className='error'}
  },label)
 }
@@ -4883,7 +5013,7 @@ function deviceForm(root,d,save,which){
    })
   }
  }
- if(which!=='photos'){
+ if(which==='battery'){
   var power=d.power||{},label=power.level>=0?power.level+'%':'Battery';
   if(power.temperature>0)label+='  ·  '+(power.temperature/10).toFixed(1)+' °C';
   if(power.estimate)label+='  ·  '+power.estimate;
@@ -4893,7 +5023,7 @@ function deviceForm(root,d,save,which){
   row('hot','Temperature alert',[0,35,38,40,42,45,48,50],' °C');
   row('shift','Shift pixels while idle');
  }
- if(which!=='battery'){
+ if(which==='photos'){
   el(root,'div',d.count+' / 40 photos   ·   '+(d.used/1048576).toFixed(1)+' / 24 MB','fp-stat');
   var track=el(root,'div',undefined,'fp-track');
   el(track,'i').style.width=Math.min(100,Math.max(d.count/40,d.used/25165824)*100)+'%';
@@ -4901,7 +5031,22 @@ function deviceForm(root,d,save,which){
   row('interval','Photo duration',[5,10,15,30,60,120,300],' sec');
   row('shuffle','Shuffle photos');row('fill','Fill screen and crop edges');
  }
- row('delay','Start after inactivity',[15,30,60,120,180,300,600,1800],'time')
+ if(which==='bedtime'||which==='desktop'){
+  el(root,'div','Bedtime','fp-stat');
+  row('morning','Wake prompt when power returns');
+  row('prompt','Prompt duration',[30,45,60],' sec');
+  el(root,'p','Bedtime suspends motion and keeps the screen black.','note');
+ }
+ if(which==='saver'||which==='desktop'||which==='photos'){
+  if(which!=='photos')el(root,'div','Screensaver','fp-stat');
+  if(which!=='desktop')row('delay','Start after inactivity',[15,30,60,120,180,300,600,1800],'time');
+  if(which!=='photos'){
+   row('clockFirst','Show clock first');
+   if(d.clockFirst)row('clockMinutes','Clock duration',[1,2,5,10,15,20,30,45,60],' min');
+   el(root,'p',d.clockFirst?'Continued inactivity starts the slideshow after the clock. Touch or motion returns to the dashboard.':'Enable the clock to add a stage before your slideshow.','note');
+   if(!d.photos||!d.count)el(root,'p','Enable Photo memories and add a photo for the slideshow.','note')
+  }
+ }
 }
 
 var closeComputer=null;
@@ -4953,7 +5098,15 @@ function desktopSettings(box){
   add(details,'code',r.fingerprint);
   var note=add(card,'p','','note'),code=add(card,'div','','pair-code');
   var end=button(card,'Stop access','btn desk-stop',stop);card.insertBefore(end,timer);
+  var pending='',review=button(card,'Review album on tablet','btn primary',function(){
+   if(present()&&pending&&panelBridge&&panelBridge.reviewAlbum){var link=pending;stop();panelBridge.reviewAlbum(link)}
+  });
+  review.style.display='none';
   function update(res){
+   if(res.album&&panelBridge&&panelBridge.reviewAlbum){
+    pending=res.album;review.style.display='';
+    review.textContent='Review link from '+new URL(pending).hostname+' · ends access'
+   }
    if(res.ok)receive(res);
    if(!res.ok||res.closed){rest(res.error||'Connection closed.');return}
    stamp=Date.now()+1000*res.left;
@@ -4989,13 +5142,15 @@ function inlineDevice(wrap){
  var actions=add(box,'div'),body=add(box,'div'),msg=add(box,'div','','fp-live');
  var bat=button(toolbar,'Battery','btn',function(){sectionName='battery';paint()});
  var pho=button(toolbar,'Photos','btn',function(){sectionName='photos';paint()});
+ var bed=button(toolbar,'Bedtime','btn',function(){sectionName='bedtime';paint()});
+ var saver=button(toolbar,'Screensaver','btn',function(){sectionName='saver';paint()});
  msg.setAttribute('role','status');
  function alive(){return document.body.contains(box)&&settingsUnlocked&&session===settingsToken}
  function refresh(change,done){
   saveJson('/api/computer',{action:'device',token:session,change:change||null},function(r){
    if(!alive())return;
    if(!r.ok||!r.device){
-     msg.textContent=r.error||'Use Fire Panel V5 to edit these options.';msg.className='fp-live fail';if(done)done(false);return
+     msg.textContent=r.error||'Use Fire Panel V6 to edit these options.';msg.className='fp-live fail';if(done)done(false);return
    }
    last=r.device;if(done)done(true);
    msg.textContent=change?'Saved on this tablet.':'';msg.className='fp-live';paint()
@@ -5004,18 +5159,20 @@ function inlineDevice(wrap){
  function paint(){
   bat.className='btn'+(sectionName==='battery'?' primary':'');
   pho.className='btn'+(sectionName==='photos'?' primary':'');
+  bed.className='btn'+(sectionName==='bedtime'?' primary':'');
+  saver.className='btn'+(sectionName==='saver'?' primary':'');
   clear(actions);if(!last)return;
   deviceForm(body,last,function(k,v,done){refresh({key:k,value:v},done)},sectionName);
   if(sectionName==='photos'){
     add(actions,'h3','Add photos','subhead');
     var list=add(actions,'div',undefined,'fp-methods');
-    [['files','Choose files'],['scan','Scan QR'],['qrfile','QR image'],['link','Link / API'],['google','Google Photos'],['immich','Immich'],['nas','NAS folder'],['zip','ZIP album']].forEach(function(item){
+    [['gallery','Choose photos'],['files','Choose files'],['share','Immich Share'],['scan','Scan QR'],['qrfile','QR image'],['link','Link / API'],['google','Google Photos'],['immich','Immich'],['nas','NAS folder'],['zip','ZIP album']].forEach(function(item){
      button(list,item[1],'btn',function(){if(alive()&&section==='App')panelBridge.photoSource(item[0])})
     });
     button(list,'Manage album','btn',function(){if(alive()&&section==='App')panelBridge.powerPhotos(true)});
     button(list,'Computer','btn',function(){if(alive())document.querySelector('.setting-menu button[data-tab="Advanced"]').click()});
     add(actions,'p','Or use Share → Fire Panel photos. Imports are private copies.','note')
-  }else{
+  }else if(sectionName==='battery'){
    add(actions,'p','Low alerts appear on battery, high alerts on power. Temperature depends on Fire OS. The estimate uses recent discharge.','note')
   }
  }
@@ -5056,7 +5213,7 @@ function appSettings(box){
  var version='';
  try{version=inPanel&&panelBridge.panelVersion?' '+panelBridge.panelVersion():''}catch(e){}
  add(identity,'strong','Fire Panel'+version);
- add(identity,'span',ready?'Connected to this tablet':inPanel?'Update to Fire Panel 5':'Browser preview');
+ add(identity,'span',ready?'Connected to this tablet':inPanel?'Update to Fire Panel 6':'Browser preview');
  var tip=add(wrap,'p','','note');
  function command(name){
    if(!settingsUnlocked||tab!=='Settings'||section!=='App')return;
@@ -5067,7 +5224,7 @@ function appSettings(box){
    launch.setAttribute('aria-label','Open app settings');
    tip.textContent='Change the URL, camera, display and boot options. Fire Panel may ask for its code.'
  }else{
-   tip.textContent=inPanel?'Use the floating gear in this version. Install Fire Panel 5 from Updates to open settings here.':'Open this dashboard in Fire Panel 5 on your tablet for native settings and the offline guide.'
+   tip.textContent=inPanel?'Use the floating gear in this version. Install Fire Panel 6 from Updates to open settings here.':'Open this dashboard in Fire Panel 6 on your tablet for native settings and the offline guide.'
  }
  if(ready&&panelBridge.dashboardFiles){
    var actions=add(wrap,'div',undefined,'panel-local');
@@ -5076,7 +5233,7 @@ function appSettings(box){
      button(actions,'Copy to Fire Panel','btn',function(){
        if(!settingsUnlocked||tab!=='Settings'||section!=='App')return;
        var values={};
-       ['fire_theme','fire_display_v7','fire_cities_v1','fire_prayers_v1','fire_done_v1','fire_notice_v1'].forEach(function(k){var v=localStorage.getItem(k);if(v)values[k]=v});
+       ['fire_theme','fire_display_v7','fire_cities_v1','fire_prayers_v1','fire_done_v1','fire_notice_v1'].forEach(function(k){var v=profileStore.getItem(k);if(v)values[k]=v});
        panelBridge.moveDashboard(settingsToken,JSON.stringify(values))
      });
    }
@@ -5103,7 +5260,7 @@ function appSettings(box){
  else{
    var fallback=add(wrap,'details',undefined,'panel-inline');
    add(fallback,'summary','Integration instructions');
-   add(fallback,'p','Set Dashboard URL in Fire Panel to your site. Place these links in its settings menu, then test them in Fire Panel 5.','note');
+   add(fallback,'p','Set Dashboard URL in Fire Panel to your site. Place these links in its settings menu, then test them in Fire Panel 6.','note');
    add(fallback,'pre','<a href="firepanel://settings">App settings</a>\n<a href="firepanel://guide">User guide</a>');
    add(fallback,'p','To hide the floating gear, add this tag to the page head.','note');
    add(fallback,'pre','<meta name="firepanel-settings" content="integrated">')
@@ -5127,7 +5284,7 @@ function gitSettings(pane){
  var check=button(header,'Check for updates now','btn primary',function(){request(dirty?'savecheck':'check')});
  var releases=add(wrap,'div',undefined,'release-pair');
  var dash=add(releases,'div',undefined,'release-line'), dashText=add(dash,'div');
- add(dashText,'strong','Dashboard · v15');
+ add(dashText,'strong','Dashboard · v16');
  var status=add(dashText,'div','','gh-status');status.setAttribute('role','status');
  var install=button(dash,'Review','btn',function(){
    if(install.textContent==='Confirm install')request('install');else{install.textContent='Confirm install';status.textContent='Install '+stage.label+'? This file will run with Termux permissions.'}
@@ -5154,7 +5311,7 @@ function gitSettings(pane){
    if(panel){
      var size=(panel.size/1048576).toFixed(1)+' MB';
      note=ready?'v'+panel.version+' · '+panel.label+' · '+size:'Up to date · build '+build;
-     if(!build&&panel.build<14)note='Earlier build on GitHub. Upload FirePanel_V5.apk to enable app updates.';
+     if(!build&&panel.build<14)note='Earlier build on GitHub. Upload FirePanel_V6.apk to enable app updates.';
      if(ready&&!nativeInstall)note+=panel.bootstrap?' · Open the saved APK once to enable in-app updates.':' · Open the signed Fire Panel APK from Downloads to update this viewer.';
      if(panelIssue)note+=' · '+panelIssue
    }
@@ -5193,7 +5350,7 @@ function gitSettings(pane){
  var forget=add(forgetLine,'input');forget.type='checkbox';
  add(forgetLine,'span','Remove saved token');
  var resolved=add(access,'p','','note');
- add(access,'p','Attach FirePanel.apk or FirePanel_V5.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch. Cleanup keeps the two newest verified downloads per product in Downloads and FileTransfer.','note');
+ add(access,'p','Attach FirePanel.apk or FirePanel_V6.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch. Cleanup keeps the two newest verified downloads per product in Downloads and FileTransfer.','note');
  add(access,'p','For private repositories, use a fine-grained token limited to this repository with Contents set to Read-only. It stays in private Termux storage.','note');
  var row=add(wrap,'div',undefined,'gh-end');
  var hint=add(row,'div',undefined,'note');
@@ -5388,9 +5545,12 @@ function renderSettings(){
    var node=add(box,'div',undefined,'subpane');node.hidden=title!==section;
    add(node,'h2',title);if(subtitle)add(node,'p',subtitle,'note');return node
  }
- var disp=pane('Display','Customize the dashboard on this browser.');
+ var disp=pane('Display','Choose how this dashboard opens and looks.');
  var toggle=[['show','Show'],['hide','Hide']];
- function sub(p,t){add(p,'h3',t,'subhead')}
+ function sub(p,t){
+   var icons={'Startup & navigation':'Display','Status bar':'Timeline','Home & calendar':'Calendar','When Weather opens':'Weather','Units':'Thermometer','Change PIN':'PIN'};
+   var h=add(p,'h3',undefined,'subhead fp-heading');add(h,'i').innerHTML=symbol(icons[t]||'Settings');add(h,'span',t)
+ }
  themePicker(disp);
  sub(disp,'Startup & navigation');
  option(disp,'Open on','startup',[['Home','Home'],['Calendar','Calendar'],['Weather','Weather'],['Tracker','Tracker']]);
@@ -5435,7 +5595,7 @@ function renderSettings(){
  add(pinCard,'p','Automatically check the PIN after the last digit. The PIN length is learned on the first successful unlock.','note');
  option(pinCard,'Lock after','lockAfter',[['60','1 min'],['120','2 min'],['300','5 min']]);
  sub(pinCard,'Change PIN');
- var updatesPane=pane('Updates','Fire Dashboard v15 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
+ var updatesPane=pane('Updates','Fire Dashboard v16 · App installs require Fire OS confirmation.');renderUpdatePane(updatesPane);
  renderCSV(pane('Tracker','Preview a CSV before adding it to your local history.'));
  faithSettings(pane('Faith','Choose the tradition and daily practices you want to see.'));
  connections141(integrations);completionSettings(integrations);
@@ -5480,6 +5640,8 @@ def dashboard_page():
     options=theme_options()
     palette=json.dumps(options,separators=(',',':'))
     page=HTML.replace('/*THEME_OPTIONS*/{}',palette,1)
+    view=json.dumps({k:v for k,v in read_json(VIEW_FILE).items() if k in VIEW_KEYS},ensure_ascii=True).replace('<',chr(92)+'u003c')
+    page=page.replace("/*PROFILE_TOKEN*/''",json.dumps(VIEW_NONCE),1).replace('/*PROFILE_DATA*/{}',view,1)
     if IN_PANEL:
         page=page.replace('http://127.0.0.1:8080/google/',ORIGIN+'/google/')
         page=page.replace('Termux permissions','Fire Panel permissions').replace('private Termux','private Fire Panel')
@@ -5490,8 +5652,8 @@ def dashboard_page():
 def portable_data():
     # Explicit PIN-protected device transfer. Never export staged code or server caches.
     items={}
-    for file in [CONFIG,HABITS,MS_FILE,GFILE,FIRE_PREF,GH_FILE]:
-        if file.exists() and file.stat().st_size<=2*1024*1024:
+    for file in [CONFIG,HABITS,MS_FILE,GFILE,FIRE_PREF,GH_FILE,VIEW_FILE]:
+        if vault.read(file.name) is not None and len(str(vault.read(file.name)))<=2*1024*1024:
             data=read_json(file)
             if file==GH_FILE:
                 data=dict(data,pending=None,panel=None,seen={},mode='notify' if data.get('mode')=='auto' else data.get('mode','off'))
@@ -5499,7 +5661,7 @@ def portable_data():
     return dict(ok=True,items=items)
 
 
-COMPUTER_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Fire Panel · Computer access</title><style>\n:root{color-scheme:dark;--bg:#0b0c10;--panel:#17191f;--tile:#1b1e25;--panel2:#242832;--line:#363d48;--text:#f8faff;--muted:#acb6c6;--blue:#9bc3ff;--blue2:#234c83;--outline:#658bb8;--good:#82e4b3;--danger:#ff9299}\n*{box-sizing:border-box}body{margin:0;color:var(--text);background:var(--bg);font:16px/1.5 system-ui,sans-serif}\nmain{max-width:1060px;padding:0 26px 42px;margin:auto}\nheader,nav,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:25px 0;border-bottom:1px solid var(--line);font-size:21px}\n.grow{flex:1}svg{color:var(--blue);flex:none;vertical-align:middle}\nbutton,.pick,select,input{border-radius:12px;padding:11px 17px;font:inherit;color:inherit;border:1px solid var(--line);background:var(--panel2);font-weight:550;cursor:pointer}\nbutton:hover,.pick:hover{border-color:var(--blue)}button:disabled{opacity:.45;cursor:default}.primary,.active{background:var(--blue2);border-color:var(--outline)}\n#pair{margin:clamp(26px,11vh,130px) auto 0;max-width:470px;text-align:center;padding:33px}\nsection,.card{background:var(--panel);border:1px solid var(--line);padding:24px;border-radius:22px}\nh1,h2,h3,p{margin:0}h1{letter-spacing:-.04em;font-size:32px;line-height:1.18;margin:12px 0}\nh2{letter-spacing:-.035em;font-size:24px}p{color:var(--muted);margin:8px 0 16px}small{color:var(--blue);font-weight:650;letter-spacing:.13em}\n#code{display:block;width:100%;font-size:32px;letter-spacing:.3em;text-align:center;padding:12px 4px 12px 14px;font-variant-numeric:tabular-nums;cursor:text}\n#pair button{display:block;width:100%;margin-top:14px}\n#message{font-size:15px;min-height:26px;color:var(--good);padding:6px 0;overflow-wrap:anywhere}\n#time{color:var(--good);font-size:15px;font-variant-numeric:tabular-nums}nav{margin:23px 0 0;gap:8px}\nnav button{background:transparent;border-color:transparent;color:var(--muted)}nav .active{color:white}\n.columns{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:18px;align-items:start}\n#drop{border:2px dashed #526077;background:#12161d;text-align:center;padding:46px 10px;border-radius:17px;margin-top:24px}\n#drop.over{background:#1a3042;border-color:var(--blue)}\n#progress{width:100%;accent-color:var(--blue);margin-top:15px}\n#log{font-size:15px;color:var(--muted);margin:12px 0 0}\n#csv,#images{max-width:100%;font-size:14px}\n#review{background:var(--panel2);padding:18px;border-radius:15px;margin-top:15px}\n#review label{display:block;margin-bottom:12px}\n#review input{width:19px;height:19px;vertical-align:middle;accent-color:var(--blue)}\n#expired{text-align:center;max-width:520px;margin:16vh auto}\n[hidden]{display:none!important}\n@media(max-width:780px){.columns{grid-template-columns:1fr}main{padding:0 12px}section,.card{padding:17px}header{font-size:17px}nav button{padding:10px}h1{font-size:26px}}\n.fp-row{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding:9px 0;color:var(--text);min-height:55px;font-size:16px}\n.fp-row select,.fp-row input{font:inherit;max-width:55%;min-height:40px;border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:11px;padding:6px 10px;cursor:pointer}\n.fp-row input[type=checkbox]{appearance:none;-webkit-appearance:none;box-sizing:border-box;min-width:50px;width:50px;min-height:29px;height:29px;max-height:29px;display:block;border-radius:22px;padding:3px;margin:6px 0;transition:.18s}\n.fp-row input[type=checkbox]:before{content:\'\';display:block;width:21px;height:21px;border-radius:100%;background:var(--muted);transition:.18s}\n.fp-row input[type=checkbox]:checked{background:var(--blue2);border-color:var(--outline)}\n.fp-row input[type=checkbox]:checked:before{transform:translateX(21px);background:var(--text)}\n.fp-stat{font-size:16px;font-weight:600;color:var(--blue);margin:12px 0 7px}\n.fp-track{background:var(--panel2);height:6px;border-radius:10px;overflow:hidden;margin:10px 0}\n.fp-track i{display:block;background:var(--blue);height:100%;border-radius:10px}\n.fp-library{background:var(--panel);padding:0 0 12px;margin:8px 0 18px}\n.fp-methods{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:7px;margin:10px 0 14px}\n.fp-methods .btn{font-size:15px;min-height:46px;white-space:normal;padding:8px}\n.fp-desk{padding:18px;border-radius:18px;border:1px solid var(--line);background:var(--tile);margin-top:13px}\n.fp-desk h3{font-size:21px;margin:0 0 10px}.fp-desk .pair-url{font-weight:650;font-size:clamp(18px,2.6vw,29px);color:var(--blue);overflow-wrap:anywhere;user-select:text}\n.fp-desk .pair-code{font-size:31px;letter-spacing:4px;font-variant-numeric:tabular-nums;font-weight:bold;margin-bottom:14px}\n.fp-desk details{font-size:15px;color:var(--muted);margin:14px 0;line-height:1.55;overflow-wrap:anywhere}\n.fp-desk summary{cursor:pointer;color:var(--blue);padding:7px 0}\n.fp-desk button{min-height:46px}.fp-desk .desk-stop{float:right;min-height:38px;color:var(--danger);margin:-4px 0 0 12px}.fp-desk .fp-count{padding-top:5px}.fp-desk h3+p{clear:both}.fp-desk .pair-code{margin-bottom:0}\n.fp-desk .fp-count{float:right;color:var(--good);font-variant-numeric:tabular-nums}\n.fp-live{color:var(--muted);font-size:15px;line-height:1.5;min-height:22px}\n.fp-live.fail{color:var(--danger)}\n.panel-controls .fp-library .note{line-height:1.5;margin:10px 0}\n#folderButton{margin:6px}@media(max-width:760px){.setting-menu{grid-template-columns:repeat(3,minmax(0,1fr))}.fp-desk{padding:12px}}\n\n</style></head><body><main>\n<header><svg width="33" height="33" viewBox="0 0 32 32" stroke="currentColor" fill="none" stroke-width="2"><rect x="2" y="5" width="28" height="22" rx="5"/><path d="M8 11h9v10H8zM21 12h4m-4 4h4m-4 4h4"/></svg><b class="grow">Fire Panel</b><span id="time">Local connection</span><button id="stop" hidden>Disconnect</button></header>\n<section id="pair"><small>COMPUTER ACCESS</small><h1>Connect to your tablet</h1><p>Enter the six digits shown in Advanced settings. Keep that screen open.</p>\n<input id="code" aria-label="One-time code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000" autofocus><button class="primary" id="connect">Connect</button><p id="error" role="alert"></p></section>\n<section hidden id="expired"><h2>Connection closed</h2><p>Start a new session from Advanced settings on the tablet.</p></section>\n<div hidden id="work">\n<nav><button data-page="photos" class="active">Photos</button><button data-page="tracker">Tracker</button><button data-page="settings">Settings</button></nav>\n<div id="message" role="status"></div>\n<div id="photos" class="columns">\n<section><small>PHOTO MEMORIES</small><h1>Send to the slideshow</h1><p>Choose several photos at once. The browser makes smaller copies before sending them to the tablet.</p>\n<div id="drop"><svg width="52" height="52" viewBox="0 0 48 48" stroke="currentColor" fill="none" stroke-width="2"><rect x="5" y="5" width="38" height="38" rx="9"/><circle cx="16" cy="16" r="4"/><path d="m6 35 11-11 7 7 7-11 11 14"/></svg><h2>Drop photos here</h2><p>JPEG, PNG or WebP</p><button class="primary" id="pick">Choose photos</button><button id="folderButton">Choose folder</button><input hidden type="file" id="folder" webkitdirectory multiple><input hidden id="images" type="file" accept="image/jpeg,image/png,image/webp" multiple></div>\n<progress id="progress" hidden></progress><div id="log" role="status"></div>\n</section>\n<section><h2>Slideshow</h2><div id="slide"></div><p>Bedtime stays black and switches off the camera.</p></section>\n</div>\n<div id="tracker" class="columns" hidden>\n<section><small>HABIT TRACKER</small><h1>Import CSV</h1><p>Choose a CSV to preview the dates and any conflicts. Blue means avoided and red means did it.</p>\n<input type="file" id="csv" accept=".csv,text/csv"><div id="review" hidden><strong id="period"></strong><p id="totals"></p><label><input id="replace" type="checkbox"> Replace conflicting dates</label><button class="primary" id="apply">Import dates</button></div></section>\n<section><h2>Export your history</h2><p>Save explicitly recorded dates as a CSV. Unmarked days stay unmarked.</p><button id="export">Download tracker.csv</button><p>Use the same format for your next import.</p><pre>date,status\n2026-01-01,blue\n2026-01-02,red</pre></section>\n</div>\n<div id="settings" class="columns" hidden><section><h2>Dashboard</h2><p>Changes sync while Advanced stays open.</p><div id="display"></div></section><section><h2>Battery and idle display</h2><div id="power"></div></section></div>\n</div></main><script>\n\'use strict\';\nfunction deviceForm(root,d,save,which){\n root.textContent=\'\';\n function el(parent,tag,txt,cls){var a=document.createElement(tag);if(cls)a.className=cls;if(txt!==undefined)a.textContent=txt;parent.appendChild(a);return a}\n function row(key,title,vals,suffix){\n  var line=el(root,\'label\',undefined,\'fp-row\');el(line,\'span\',title);\n  var control=el(line,vals?\'select\':\'input\');control.setAttribute(\'aria-label\',title);\n  if(vals){\n   vals.forEach(function(v){\n    var label=v===0?\'Off\':suffix===\'time\'?(v>=60?v/60+\' min\':v+\' sec\'):v+suffix;\n    var opt=el(control,\'option\',label);opt.value=v\n   });\n   if(vals.indexOf(d[key])<0)el(control,\'option\',\'Custom\').value=d[key];\n   control.value=d[key]\n  }else{control.type=\'checkbox\';control.checked=!!d[key]}\n  control.onchange=function(){\n   control.disabled=true;\n   save(key,vals?Number(control.value):control.checked,function(ok){\n    control.disabled=false;if(!ok){if(vals)control.value=d[key];else control.checked=d[key]}\n   })\n  }\n }\n if(which!==\'photos\'){\n  var power=d.power||{},label=power.level>=0?power.level+\'%\':\'Battery\';\n  if(power.temperature>0)label+=\'  ·  \'+(power.temperature/10).toFixed(1)+\' °C\';\n  if(power.estimate)label+=\'  ·  \'+power.estimate;\n  el(root,\'div\',label,\'fp-stat\');\n  row(\'low\',\'Low battery\',[0,5,10,15,20,25,30,35,40,45,50],\'%\');\n  row(\'high\',\'High charge\',[0,55,60,65,70,75,80,85,90,95,100],\'%\');\n  row(\'hot\',\'Temperature alert\',[0,35,38,40,42,45,48,50],\' °C\');\n  row(\'shift\',\'Shift pixels while idle\');\n }\n if(which!==\'battery\'){\n  el(root,\'div\',d.count+\' / 40 photos   ·   \'+(d.used/1048576).toFixed(1)+\' / 24 MB\',\'fp-stat\');\n  var track=el(root,\'div\',undefined,\'fp-track\');\n  el(track,\'i\').style.width=Math.min(100,Math.max(d.count/40,d.used/25165824)*100)+\'%\';\n  row(\'photos\',\'Show memories while idle\');\n  row(\'interval\',\'Photo duration\',[5,10,15,30,60,120,300],\' sec\');\n  row(\'shuffle\',\'Shuffle photos\');row(\'fill\',\'Fill screen and crop edges\');\n }\n row(\'delay\',\'Start after inactivity\',[15,30,60,120,180,300,600,1800],\'time\')\n}\n\nconst $=id=>document.getElementById(id);\nlet token=\'\',dead=false,deadline=0,task=null,pendingCSV=null,connected=false;\nfunction note(msg,bad=false){$(\'message\').textContent=msg;$(\'message\').style.color=bad?\'var(--danger)\':\'var(--good)\'}\nfunction expire(){\n if(dead)return;dead=true;token=\'\';pendingCSV=null;clearInterval(task);\n $(\'time\').textContent=\'Offline\';$(\'pair\').remove();$(\'stop\').hidden=true;$(\'work\').remove();$(\'expired\').hidden=false\n}\nasync function send(path,obj){\n if(dead)throw Error(\'Closed\');\n const headers={\'Content-Type\':path===\'/photo\'?\'application/octet-stream\':\'application/json\'};\n if(token)headers.Authorization=token;\n const res=await fetch(path,{method:\'POST\',headers,body:path===\'/photo\'?obj:JSON.stringify(obj),cache:\'no-store\',credentials:\'omit\',redirect:\'error\'});\n if(res.status===403){expire();throw Error(\'Closed\')}\n const data=await res.json();\n if(!res.ok||!data.ok)throw Error(data.error||\'Try again.\');\n return data\n}\nfunction action(action,body={}){return send(\'/action\',{...body,action})}\nfunction error(e){if(!dead)note(e.message||\'Connection interrupted.\',true)}\nconst displayRows=[\n [\'startup\',\'Open on\',\'Home Calendar Weather Tracker\'],[\'clock\',\'Clock format\',\'auto 12 24\',\'Device|12 hour|24 hour\'],\n [\'dateStyle\',\'Date\',\'long short off\',\'Long|Short|Hide\'],[\'barStyle\',\'Refresh and sleep\',\'both icons\',\'Icons + labels|Icons only\'],\n [\'navStyle\',\'Sidebar\',\'full icons\',\'Icons + labels|Icons only\'],[\'layout\',\'Home layout\',\'wide even\',\'Wider progress|Equal tiles\'],\n [\'marks\',\'Home habit marks\',\'show hide\',\'Show|Hide\'],[\'battery\',\'Battery indicator\',\'show hide\',\'Show|Hide\'],[\'agenda\',\'Agenda\',\'relaxed compact\',\'Relaxed|Compact\'],\n [\'layer\',\'Weather layer\',\'rain chance temp wind\',\'Rain|Precipitation|Temperature|Wind\'],[\'radius\',\'Radius\',\'500 5000\',\'500 km|5,000 km\'],\n [\'temp\',\'Temperature\',\'C F\',\'°C|°F\'],[\'wind\',\'Wind speed\',\'km/h m/s mph\']];\nfunction drawDevice(device){\n if(!device){\n  $(\'power\').textContent=\'Use Fire Panel V5 for battery controls.\';$(\'photos\').hidden=true;\n  document.querySelector(\'[data-page=photos]\').hidden=true;\n  document.querySelector(\'[data-page=tracker]\').click();return\n }\n function change(key,value,done){\n  action(\'device\',{key,value}).then(r=>{done(true);drawDevice(r.device);note(\'Saved on the tablet.\')}).catch(e=>{done(false);error(e)})\n }\n deviceForm($(\'slide\'),device,change,\'photos\');\n deviceForm($(\'power\'),device,change,\'battery\')\n}\nfunction draw(state){\n drawDevice(state.device);\n for(const [key,label,values,labels] of displayRows){\n  const row=document.createElement(\'label\'),select=document.createElement(\'select\');\n  row.className=\'fp-row\';row.textContent=label;select.setAttribute(\'aria-label\',label);\n  values.split(\' \').forEach((v,i)=>select.add(new Option(labels?labels.split(\'|\')[i]:v,v)));\n  select.value=state.view[key];row.append(select);$(\'display\').append(row);\n  select.onchange=async()=>{\n   select.disabled=true;\n   try{await action(\'view\',{values:{[key]:select.value}});state.view[key]=select.value;note(\'Sent to the tablet.\')}\n   catch(e){select.value=state.view[key];error(e)}finally{select.disabled=false}\n  }\n }\n}\nfunction clock(){\n const remaining=Math.ceil((deadline-Date.now())/1000);\n if(remaining<=0){expire();return}\n $(\'time\').textContent=\'●  Connected   \'+Math.floor(remaining/60)+\':\'+String(remaining%60).padStart(2,\'0\')\n}\n$(\'connect\').onclick=async()=>{\n const code=$(\'code\').value.trim();if(!/^\\d{6}$/.test(code)){$(\'error\').textContent=\'Enter all six digits.\';return}\n $(\'connect\').disabled=true;\n try{\n  const res=await send(\'/pair\',{code});token=res.token;$(\'code\').value=\'\';\n  const state=await action(\'state\');\n  deadline=Date.now()+state.left*1000;draw(state);connected=true;\n  $(\'pair\').hidden=true;$(\'stop\').hidden=false;$(\'work\').hidden=false;\n  clock();let n=0;\n  task=setInterval(async()=>{clock();if(dead||++n%3)return;\n    try{const check=await action(\'ping\');deadline=Date.now()+check.left*1000}catch(e){expire()}\n  },1000)\n }catch(e){if(token){expire()}else if(!dead){$(\'error\').textContent=e.message;$(\'connect\').disabled=false;$(\'code\').select()}}\n};\n$(\'code\').onkeydown=e=>{if(e.key===\'Enter\')$(\'connect\').click()};\n$(\'stop\').onclick=async()=>{try{await action(\'close\')}finally{expire()}};\nwindow.addEventListener(\'pagehide\',()=>{if(token&&!dead)fetch(\'/action\',{method:\'POST\',headers:{\'Content-Type\':\'application/json\',Authorization:token},body:\'{"action":"close"}\',keepalive:true}).catch(()=>{})});\nfor(const b of document.querySelectorAll(\'[data-page]\'))b.onclick=()=>{\n for(const tab of document.querySelectorAll(\'[data-page]\')){\n  $(tab.dataset.page).hidden=tab!==b;tab.classList.toggle(\'active\',tab===b)\n }note(\'\')\n};\n$(\'export\').onclick=async()=>{\n try{\n  const {csv}=await action(\'export\');\n  const href=URL.createObjectURL(new Blob([csv],{type:\'text/csv;charset=utf-8\'}));\n  const a=document.createElement(\'a\');a.download=\'tracker.csv\';a.href=href;a.click();setTimeout(()=>URL.revokeObjectURL(href),5000);\n  note(\'CSV prepared.\')\n }catch(e){error(e)}\n};\n$(\'csv\').onchange=async()=>{\n const file=$(\'csv\').files[0];pendingCSV=null;$(\'review\').hidden=true;\n if(!file)return;if(file.size>262144)return note(\'Choose a file under 256 KB.\',true);\n try{\n  const text=await file.text(),r=await action(\'preview\',{text});\n  if($(\'csv\').files[0]!==file)return;\n  pendingCSV={text,stamp:r.stamp};$(\'replace\').checked=false;\n  $(\'period\').textContent=r.first+\' — \'+r.last;\n  $(\'totals\').textContent=r.blue+\' avoided · \'+r.red+\' did it · \'+r.new+\' new · \'+r.conflicts+\' conflicts\';\n  $(\'review\').hidden=false;note(\'Preview ready. No dates changed.\')\n }catch(e){error(e)}\n};\n$(\'apply\').onclick=async()=>{\n if(!pendingCSV)return;$(\'apply\').disabled=true;\n try{await action(\'apply\',{...pendingCSV,replace:$(\'replace\').checked});$(\'review\').hidden=true;pendingCSV=null;$(\'csv\').value=\'\';note(\'Tracker saved. Undo is available on the tablet until the next change.\')}\n catch(e){error(e)}finally{if(!dead)$(\'apply\').disabled=false}\n};\nasync function resize(file){\n if(!/^image\\/(jpeg|png|webp)$/.test(file.type)||file.size>32*1024*1024)throw Error(\'Unsupported photo\');\n const img=await createImageBitmap(file);\n try{\n  const factor=Math.min(1,1280/Math.max(img.width,img.height)),cv=document.createElement(\'canvas\');\n  cv.width=Math.max(1,Math.round(img.width*factor));cv.height=Math.max(1,Math.round(img.height*factor));\n  const ct=cv.getContext(\'2d\');ct.fillStyle=\'#111\';ct.fillRect(0,0,cv.width,cv.height);ct.drawImage(img,0,0,cv.width,cv.height);\n  const out=await new Promise(resolve=>cv.toBlob(resolve,\'image/jpeg\',.9));if(!out)throw Error(\'Image unavailable\');return out\n }finally{img.close()}\n}\nlet sending=false;\nasync function upload(list){\n if(sending||!list.length)return;\n const files=Array.from(list);sending=true;$(\'pick\').disabled=$(\'folderButton\').disabled=true;let added=0,skipped=0,count=0;\n const bar=$(\'progress\');bar.hidden=false;bar.value=0;bar.max=files.length;\n try{\n  for(const file of files){\n   if(dead)return;\n   $(\'log\').textContent=\'Preparing \'+(count+1)+\' of \'+files.length+\'…\';\n   let blob;try{blob=await resize(file)}catch(e){skipped++;bar.value=++count;continue}\n   const r=await send(\'/photo\',blob);if(dead)return;\n   drawDevice(r.device);bar.value=++count;\n   if(r.status===\'full\'){note(\'The album is full. Manage photos on your tablet.\',true);break}\n   if(r.status===\'added\')added++;else skipped++\n  }\n  if(!dead)$(\'log\').textContent=added+\' added · \'+skipped+\' skipped · \'+(files.length-count)+\' remaining\'\n }catch(e){error(e)}finally{sending=false;if(!dead){$(\'images\').value=\'\';$(\'pick\').disabled=$(\'folderButton\').disabled=false}}\n}\nif(!(\'webkitdirectory\' in $(\'folder\')))$(\'folderButton\').hidden=true;\n$(\'folderButton\').onclick=()=>$(\'folder\').click();\n$(\'folder\').onchange=()=>{\n const all=Array.from($(\'folder\').files).filter(f=>/^image\\/(jpeg|png|webp)$/.test(f.type));\n $(\'folder\').value=\'\';\n if(!all.length)return note(\'No supported images found in this folder.\',true);\n if(confirm(\'Send up to \'+Math.min(all.length,40)+\' photos from this folder and its subfolders?\'))upload(all.slice(0,40))\n};\n$(\'pick\').onclick=()=>$(\'images\').click();\n$(\'images\').onchange=()=>upload($(\'images\').files);\n$(\'drop\').ondragover=e=>{e.preventDefault();$(\'drop\').classList.add(\'over\')};\n$(\'drop\').ondragleave=()=>$(\'drop\').classList.remove(\'over\');\n$(\'drop\').ondrop=e=>{e.preventDefault();$(\'drop\').classList.remove(\'over\');upload(e.dataTransfer.files)};\n</script></body></html>\n'
+COMPUTER_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Fire Panel · Computer access</title><style>\n:root{color-scheme:dark;--bg:#0b0c10;--panel:#17191f;--tile:#1b1e25;--panel2:#242832;--line:#363d48;--text:#f8faff;--muted:#acb6c6;--blue:#9bc3ff;--blue2:#234c83;--outline:#658bb8;--good:#82e4b3;--danger:#ff9299}\n*{box-sizing:border-box}body{margin:0;color:var(--text);background:var(--bg);font:16px/1.5 system-ui,sans-serif}\nmain{max-width:1060px;padding:0 26px 42px;margin:auto}\nheader,nav,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:25px 0;border-bottom:1px solid var(--line);font-size:21px}\n.grow{flex:1}svg{color:var(--blue);flex:none;vertical-align:middle}\nbutton,.pick,select,input{border-radius:12px;padding:11px 17px;font:inherit;color:inherit;border:1px solid var(--line);background:var(--panel2);font-weight:550;cursor:pointer}\nbutton:hover,.pick:hover{border-color:var(--blue)}button:disabled{opacity:.45;cursor:default}.primary,.active{background:var(--blue2);border-color:var(--outline)}\n#pair{margin:clamp(26px,11vh,130px) auto 0;max-width:470px;text-align:center;padding:33px}\nsection,.card{background:var(--panel);border:1px solid var(--line);padding:24px;border-radius:22px}\nh1,h2,h3,p{margin:0}h1{letter-spacing:-.04em;font-size:32px;line-height:1.18;margin:12px 0}\nh2{letter-spacing:-.035em;font-size:24px}p{color:var(--muted);margin:8px 0 16px}small{color:var(--blue);font-weight:650;letter-spacing:.13em}\n#code{display:block;width:100%;font-size:32px;letter-spacing:.3em;text-align:center;padding:12px 4px 12px 14px;font-variant-numeric:tabular-nums;cursor:text}\n#pair button{display:block;width:100%;margin-top:14px}\n#message{font-size:15px;min-height:26px;color:var(--good);padding:6px 0;overflow-wrap:anywhere}\n#time{color:var(--good);font-size:15px;font-variant-numeric:tabular-nums}nav{margin:23px 0 0;gap:8px}\nnav button{background:transparent;border-color:transparent;color:var(--muted)}nav .active{color:white}\n.columns{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:18px;align-items:start}\n#drop{border:2px dashed #526077;background:#12161d;text-align:center;padding:46px 10px;border-radius:17px;margin-top:24px}\n#drop.over{background:#1a3042;border-color:var(--blue)}\n#progress{width:100%;accent-color:var(--blue);margin-top:15px}\n#log{font-size:15px;color:var(--muted);margin:12px 0 0}\n#csv,#images{max-width:100%;font-size:14px}\n#review{background:var(--panel2);padding:18px;border-radius:15px;margin-top:15px}\n#review label{display:block;margin-bottom:12px}\n#review input{width:19px;height:19px;vertical-align:middle;accent-color:var(--blue)}\n#expired{text-align:center;max-width:520px;margin:16vh auto}\n[hidden]{display:none!important}\n@media(max-width:780px){.columns{grid-template-columns:1fr}main{padding:0 12px}section,.card{padding:17px}header{font-size:17px}nav button{padding:10px}h1{font-size:26px}}\n.fp-row{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding:9px 0;color:var(--text);min-height:55px;font-size:16px}\n.fp-row select,.fp-row input{font:inherit;max-width:55%;min-height:40px;border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:11px;padding:6px 10px;cursor:pointer}\n.fp-row input[type=checkbox]{appearance:none;-webkit-appearance:none;box-sizing:border-box;min-width:50px;width:50px;min-height:29px;height:29px;max-height:29px;display:block;border-radius:22px;padding:3px;margin:6px 0;transition:.18s}\n.fp-row input[type=checkbox]:before{content:\'\';display:block;width:21px;height:21px;border-radius:100%;background:var(--muted);transition:.18s}\n.fp-row input[type=checkbox]:checked{background:var(--blue2);border-color:var(--outline)}\n.fp-row input[type=checkbox]:checked:before{transform:translateX(21px);background:var(--text)}\n.fp-stat{font-size:16px;font-weight:600;color:var(--blue);margin:12px 0 7px}\n.fp-track{background:var(--panel2);height:6px;border-radius:10px;overflow:hidden;margin:10px 0}\n.fp-track i{display:block;background:var(--blue);height:100%;border-radius:10px}\n.fp-library{background:var(--panel);padding:0 0 12px;margin:8px 0 18px}\n.fp-methods{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:7px;margin:10px 0 14px}\n.fp-methods .btn{font-size:15px;min-height:46px;white-space:normal;padding:8px}\n.fp-desk{padding:18px;border-radius:18px;border:1px solid var(--line);background:var(--tile);margin-top:13px}\n.fp-desk h3{font-size:21px;margin:0 0 10px}.fp-desk .pair-url{font-weight:650;font-size:clamp(18px,2.6vw,29px);color:var(--blue);overflow-wrap:anywhere;user-select:text}\n.fp-desk .pair-code{font-size:31px;letter-spacing:4px;font-variant-numeric:tabular-nums;font-weight:bold;margin-bottom:14px}\n.fp-desk details{font-size:15px;color:var(--muted);margin:14px 0;line-height:1.55;overflow-wrap:anywhere}\n.fp-desk summary{cursor:pointer;color:var(--blue);padding:7px 0}\n.fp-desk button{min-height:46px}.fp-desk .desk-stop{float:right;min-height:38px;color:var(--danger);margin:-4px 0 0 12px}.fp-desk .fp-count{padding-top:5px}.fp-desk h3+p{clear:both}.fp-desk .pair-code{margin-bottom:0}\n.fp-desk .fp-count{float:right;color:var(--good);font-variant-numeric:tabular-nums}\n.fp-live{color:var(--muted);font-size:15px;line-height:1.5;min-height:22px}\n.fp-live.fail{color:var(--danger)}\n.panel-controls .fp-library .note{line-height:1.5;margin:10px 0}\n#folderButton{margin:6px}@media(max-width:760px){.setting-menu{grid-template-columns:repeat(3,minmax(0,1fr))}.fp-desk{padding:12px}}\n\nh3.subhead.fp-heading{display:flex;align-items:center;gap:10px;margin:20px 0 5px;color:var(--text);font-size:17px;letter-spacing:0;text-transform:none}\n.fp-heading i{display:grid;place-items:center;flex:none;background:var(--blue2);border-radius:11px;width:34px;height:34px;color:var(--blue)}\n.fp-heading svg{width:20px;height:20px}\n\n</style></head><body><main>\n<header><svg width="33" height="33" viewBox="0 0 32 32" stroke="currentColor" fill="none" stroke-width="2"><rect x="2" y="5" width="28" height="22" rx="5"/><path d="M8 11h9v10H8zM21 12h4m-4 4h4m-4 4h4"/></svg><b class="grow">Fire Panel</b><span id="time">Local connection</span><button id="stop" hidden>Disconnect</button></header>\n<section id="pair"><small>COMPUTER ACCESS</small><h1>Connect to your tablet</h1><p>Enter the six digits shown in Advanced settings. Keep that screen open.</p>\n<input id="code" aria-label="One-time code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000" autofocus><button class="primary" id="connect">Connect</button><p id="error" role="alert"></p></section>\n<section hidden id="expired"><h2>Connection closed</h2><p>Start a new session from Advanced settings on the tablet.</p></section>\n<div hidden id="work">\n<nav><button data-page="photos" class="active">Photos</button><button data-page="tracker">Tracker</button><button data-page="settings">Settings</button></nav>\n<div id="message" role="status"></div>\n<div id="photos" class="columns">\n<section><small>PHOTO MEMORIES</small><h1>Send to the slideshow</h1><p>Choose several photos at once. The browser makes smaller copies before sending them to the tablet.</p>\n<div id="drop"><svg width="52" height="52" viewBox="0 0 48 48" stroke="currentColor" fill="none" stroke-width="2"><rect x="5" y="5" width="38" height="38" rx="9"/><circle cx="16" cy="16" r="4"/><path d="m6 35 11-11 7 7 7-11 11 14"/></svg><h2>Drop photos here</h2><p>JPEG, PNG or WebP</p><button class="primary" id="pick">Choose photos</button><button id="folderButton">Choose folder</button><input hidden type="file" id="folder" webkitdirectory multiple><input hidden id="images" type="file" accept="image/jpeg,image/png,image/webp" multiple></div>\n<h2>Share an album link</h2><p>Use an Immich share, image or JSON feed URL. A localhost address will use this computer’s Wi-Fi address. Your server must allow connections from the tablet.</p>\n<input id="albumURL" type="url" autocomplete="off" aria-label="Album link" placeholder="https://photos.example/share/…" style="width:100%;margin-bottom:10px"><button id="sendAlbum">Send link to tablet</button>\n<progress id="progress" hidden></progress><div id="log" role="status"></div>\n</section>\n<section><h2>Slideshow</h2><div id="slide"></div><div id="stages"></div></section>\n</div>\n<div id="tracker" class="columns" hidden>\n<section><small>HABIT TRACKER</small><h1>Import CSV</h1><p>Choose a CSV to preview the dates and any conflicts. Blue means avoided and red means did it.</p>\n<input type="file" id="csv" accept=".csv,text/csv"><div id="review" hidden><strong id="period"></strong><p id="totals"></p><label><input id="replace" type="checkbox"> Replace conflicting dates</label><button class="primary" id="apply">Import dates</button></div></section>\n<section><h2>Export your history</h2><p>Save explicitly recorded dates as a CSV. Unmarked days stay unmarked.</p><button id="export">Download tracker.csv</button><p>Use the same format for your next import.</p><pre>date,status\n2026-01-01,blue\n2026-01-02,red</pre></section>\n</div>\n<div id="settings" class="columns" hidden><section><h2>Dashboard</h2><p>Changes sync while Advanced stays open.</p><div id="display"></div></section><section><h2>Battery and idle display</h2><div id="power"></div></section></div>\n</div></main><script>\n\'use strict\';\nfunction deviceForm(root,d,save,which){\n root.textContent=\'\';\n function el(parent,tag,txt,cls){var a=document.createElement(tag);if(cls)a.className=cls;if(txt!==undefined)a.textContent=txt;parent.appendChild(a);return a}\n function row(key,title,vals,suffix){\n  var line=el(root,\'label\',undefined,\'fp-row\');el(line,\'span\',title);\n  var control=el(line,vals?\'select\':\'input\');control.setAttribute(\'aria-label\',title);\n  if(vals){\n   vals.forEach(function(v){\n    var label=v===0?\'Off\':suffix===\'time\'?(v>=60?v/60+\' min\':v+\' sec\'):v+suffix;\n    var opt=el(control,\'option\',label);opt.value=v\n   });\n   if(vals.indexOf(d[key])<0)el(control,\'option\',\'Custom\').value=d[key];\n   control.value=d[key]\n  }else{control.type=\'checkbox\';control.checked=!!d[key]}\n  control.onchange=function(){\n   control.disabled=true;\n   save(key,vals?Number(control.value):control.checked,function(ok){\n    control.disabled=false;if(!ok){if(vals)control.value=d[key];else control.checked=d[key]}\n   })\n  }\n }\n if(which===\'battery\'){\n  var power=d.power||{},label=power.level>=0?power.level+\'%\':\'Battery\';\n  if(power.temperature>0)label+=\'  ·  \'+(power.temperature/10).toFixed(1)+\' °C\';\n  if(power.estimate)label+=\'  ·  \'+power.estimate;\n  el(root,\'div\',label,\'fp-stat\');\n  row(\'low\',\'Low battery\',[0,5,10,15,20,25,30,35,40,45,50],\'%\');\n  row(\'high\',\'High charge\',[0,55,60,65,70,75,80,85,90,95,100],\'%\');\n  row(\'hot\',\'Temperature alert\',[0,35,38,40,42,45,48,50],\' °C\');\n  row(\'shift\',\'Shift pixels while idle\');\n }\n if(which===\'photos\'){\n  el(root,\'div\',d.count+\' / 40 photos   ·   \'+(d.used/1048576).toFixed(1)+\' / 24 MB\',\'fp-stat\');\n  var track=el(root,\'div\',undefined,\'fp-track\');\n  el(track,\'i\').style.width=Math.min(100,Math.max(d.count/40,d.used/25165824)*100)+\'%\';\n  row(\'photos\',\'Show memories while idle\');\n  row(\'interval\',\'Photo duration\',[5,10,15,30,60,120,300],\' sec\');\n  row(\'shuffle\',\'Shuffle photos\');row(\'fill\',\'Fill screen and crop edges\');\n }\n if(which===\'bedtime\'||which===\'desktop\'){\n  el(root,\'div\',\'Bedtime\',\'fp-stat\');\n  row(\'morning\',\'Wake prompt when power returns\');\n  row(\'prompt\',\'Prompt duration\',[30,45,60],\' sec\');\n  el(root,\'p\',\'Bedtime suspends motion and keeps the screen black.\',\'note\');\n }\n if(which===\'saver\'||which===\'desktop\'||which===\'photos\'){\n  if(which!==\'photos\')el(root,\'div\',\'Screensaver\',\'fp-stat\');\n  if(which!==\'desktop\')row(\'delay\',\'Start after inactivity\',[15,30,60,120,180,300,600,1800],\'time\');\n  if(which!==\'photos\'){\n   row(\'clockFirst\',\'Show clock first\');\n   if(d.clockFirst)row(\'clockMinutes\',\'Clock duration\',[1,2,5,10,15,20,30,45,60],\' min\');\n   el(root,\'p\',d.clockFirst?\'Continued inactivity starts the slideshow after the clock. Touch or motion returns to the dashboard.\':\'Enable the clock to add a stage before your slideshow.\',\'note\');\n   if(!d.photos||!d.count)el(root,\'p\',\'Enable Photo memories and add a photo for the slideshow.\',\'note\')\n  }\n }\n}\n\nconst $=id=>document.getElementById(id);\nlet token=\'\',dead=false,deadline=0,task=null,pendingCSV=null,connected=false;\nfunction note(msg,bad=false){$(\'message\').textContent=msg;$(\'message\').style.color=bad?\'var(--danger)\':\'var(--good)\'}\nfunction expire(){\n if(dead)return;dead=true;token=\'\';pendingCSV=null;clearInterval(task);\n $(\'time\').textContent=\'Offline\';$(\'pair\').remove();$(\'stop\').hidden=true;$(\'work\').remove();$(\'expired\').hidden=false\n}\nasync function send(path,obj){\n if(dead)throw Error(\'Closed\');\n const headers={\'Content-Type\':path===\'/photo\'?\'application/octet-stream\':\'application/json\'};\n if(token)headers.Authorization=token;\n const res=await fetch(path,{method:\'POST\',headers,body:path===\'/photo\'?obj:JSON.stringify(obj),cache:\'no-store\',credentials:\'omit\',redirect:\'error\'});\n if(res.status===403){expire();throw Error(\'Closed\')}\n const data=await res.json();\n if(!res.ok||!data.ok)throw Error(data.error||\'Try again.\');\n return data\n}\n$(\'sendAlbum\').onclick=async()=>{\n try{await action(\'album\',{url:$(\'albumURL\').value.trim()});$(\'albumURL\').value=\'\';note(\'Review the link in Advanced on your tablet to finish importing.\')}\n catch(e){error(e)}\n};\nfunction action(action,body={}){return send(\'/action\',{...body,action})}\nfunction error(e){if(!dead)note(e.message||\'Connection interrupted.\',true)}\nconst displayRows=[\n [\'startup\',\'Open on\',\'Home Calendar Weather Tracker\'],[\'clock\',\'Clock format\',\'auto 12 24\',\'Device|12 hour|24 hour\'],\n [\'dateStyle\',\'Date\',\'long short off\',\'Long|Short|Hide\'],[\'barStyle\',\'Refresh and sleep\',\'both icons\',\'Icons + labels|Icons only\'],\n [\'navStyle\',\'Sidebar\',\'full icons\',\'Icons + labels|Icons only\'],[\'layout\',\'Home layout\',\'wide even\',\'Wider progress|Equal tiles\'],\n [\'marks\',\'Home habit marks\',\'show hide\',\'Show|Hide\'],[\'battery\',\'Battery indicator\',\'show hide\',\'Show|Hide\'],[\'agenda\',\'Agenda\',\'relaxed compact\',\'Relaxed|Compact\'],\n [\'layer\',\'Weather layer\',\'rain chance temp wind\',\'Rain|Precipitation|Temperature|Wind\'],[\'radius\',\'Radius\',\'500 5000\',\'500 km|5,000 km\'],\n [\'temp\',\'Temperature\',\'C F\',\'°C|°F\'],[\'wind\',\'Wind speed\',\'km/h m/s mph\']];\nfunction drawDevice(device){\n if(!device){\n  $(\'power\').textContent=\'Use Fire Panel V6 for battery controls.\';$(\'photos\').hidden=true;\n  document.querySelector(\'[data-page=photos]\').hidden=true;\n  document.querySelector(\'[data-page=tracker]\').click();return\n }\n function change(key,value,done){\n  action(\'device\',{key,value}).then(r=>{done(true);drawDevice(r.device);note(\'Saved on the tablet.\')}).catch(e=>{done(false);error(e)})\n }\n deviceForm($(\'slide\'),device,change,\'photos\');\n deviceForm($(\'stages\'),device,change,\'desktop\');\n deviceForm($(\'power\'),device,change,\'battery\')\n}\nfunction draw(state){\n drawDevice(state.device);\n for(const [key,label,values,labels] of displayRows){\n  const row=document.createElement(\'label\'),select=document.createElement(\'select\');\n  row.className=\'fp-row\';row.textContent=label;select.setAttribute(\'aria-label\',label);\n  values.split(\' \').forEach((v,i)=>select.add(new Option(labels?labels.split(\'|\')[i]:v,v)));\n  select.value=state.view[key];row.append(select);$(\'display\').append(row);\n  select.onchange=async()=>{\n   select.disabled=true;\n   try{await action(\'view\',{values:{[key]:select.value}});state.view[key]=select.value;note(\'Sent to the tablet.\')}\n   catch(e){select.value=state.view[key];error(e)}finally{select.disabled=false}\n  }\n }\n}\nfunction clock(){\n const remaining=Math.ceil((deadline-Date.now())/1000);\n if(remaining<=0){expire();return}\n $(\'time\').textContent=\'●  Connected   \'+Math.floor(remaining/60)+\':\'+String(remaining%60).padStart(2,\'0\')\n}\n$(\'connect\').onclick=async()=>{\n const code=$(\'code\').value.trim();if(!/^\\d{6}$/.test(code)){$(\'error\').textContent=\'Enter all six digits.\';return}\n $(\'connect\').disabled=true;\n try{\n  const res=await send(\'/pair\',{code});token=res.token;$(\'code\').value=\'\';\n  const state=await action(\'state\');\n  deadline=Date.now()+state.left*1000;draw(state);connected=true;\n  $(\'pair\').hidden=true;$(\'stop\').hidden=false;$(\'work\').hidden=false;\n  clock();let n=0;\n  task=setInterval(async()=>{clock();if(dead||++n%3)return;\n    try{const check=await action(\'ping\');deadline=Date.now()+check.left*1000}catch(e){expire()}\n  },1000)\n }catch(e){if(token){expire()}else if(!dead){$(\'error\').textContent=e.message;$(\'connect\').disabled=false;$(\'code\').select()}}\n};\n$(\'code\').onkeydown=e=>{if(e.key===\'Enter\')$(\'connect\').click()};\n$(\'stop\').onclick=async()=>{try{await action(\'close\')}finally{expire()}};\nwindow.addEventListener(\'pagehide\',()=>{if(token&&!dead)fetch(\'/action\',{method:\'POST\',headers:{\'Content-Type\':\'application/json\',Authorization:token},body:\'{"action":"close"}\',keepalive:true}).catch(()=>{})});\nfor(const b of document.querySelectorAll(\'[data-page]\'))b.onclick=()=>{\n for(const tab of document.querySelectorAll(\'[data-page]\')){\n  $(tab.dataset.page).hidden=tab!==b;tab.classList.toggle(\'active\',tab===b)\n }note(\'\')\n};\n$(\'export\').onclick=async()=>{\n try{\n  const {csv}=await action(\'export\');\n  const href=URL.createObjectURL(new Blob([csv],{type:\'text/csv;charset=utf-8\'}));\n  const a=document.createElement(\'a\');a.download=\'tracker.csv\';a.href=href;a.click();setTimeout(()=>URL.revokeObjectURL(href),5000);\n  note(\'CSV prepared.\')\n }catch(e){error(e)}\n};\n$(\'csv\').onchange=async()=>{\n const file=$(\'csv\').files[0];pendingCSV=null;$(\'review\').hidden=true;\n if(!file)return;if(file.size>262144)return note(\'Choose a file under 256 KB.\',true);\n try{\n  const text=await file.text(),r=await action(\'preview\',{text});\n  if($(\'csv\').files[0]!==file)return;\n  pendingCSV={text,stamp:r.stamp};$(\'replace\').checked=false;\n  $(\'period\').textContent=r.first+\' — \'+r.last;\n  $(\'totals\').textContent=r.blue+\' avoided · \'+r.red+\' did it · \'+r.new+\' new · \'+r.conflicts+\' conflicts\';\n  $(\'review\').hidden=false;note(\'Preview ready. No dates changed.\')\n }catch(e){error(e)}\n};\n$(\'apply\').onclick=async()=>{\n if(!pendingCSV)return;$(\'apply\').disabled=true;\n try{await action(\'apply\',{...pendingCSV,replace:$(\'replace\').checked});$(\'review\').hidden=true;pendingCSV=null;$(\'csv\').value=\'\';note(\'Tracker saved. Undo is available on the tablet until the next change.\')}\n catch(e){error(e)}finally{if(!dead)$(\'apply\').disabled=false}\n};\nasync function resize(file){\n if(!/^image\\/(jpeg|png|webp)$/.test(file.type)||file.size>32*1024*1024)throw Error(\'Unsupported photo\');\n const img=await createImageBitmap(file);\n try{\n  const factor=Math.min(1,1280/Math.max(img.width,img.height)),cv=document.createElement(\'canvas\');\n  cv.width=Math.max(1,Math.round(img.width*factor));cv.height=Math.max(1,Math.round(img.height*factor));\n  const ct=cv.getContext(\'2d\');ct.fillStyle=\'#111\';ct.fillRect(0,0,cv.width,cv.height);ct.drawImage(img,0,0,cv.width,cv.height);\n  const out=await new Promise(resolve=>cv.toBlob(resolve,\'image/jpeg\',.9));if(!out)throw Error(\'Image unavailable\');return out\n }finally{img.close()}\n}\nlet sending=false;\nasync function upload(list){\n if(sending||!list.length)return;\n const files=Array.from(list);sending=true;$(\'pick\').disabled=$(\'folderButton\').disabled=true;let added=0,skipped=0,count=0;\n const bar=$(\'progress\');bar.hidden=false;bar.value=0;bar.max=files.length;\n try{\n  for(const file of files){\n   if(dead)return;\n   $(\'log\').textContent=\'Preparing \'+(count+1)+\' of \'+files.length+\'…\';\n   let blob;try{blob=await resize(file)}catch(e){skipped++;bar.value=++count;continue}\n   const r=await send(\'/photo\',blob);if(dead)return;\n   drawDevice(r.device);bar.value=++count;\n   if(r.status===\'full\'){note(\'The album is full. Manage photos on your tablet.\',true);break}\n   if(r.status===\'added\')added++;else skipped++\n  }\n  if(!dead)$(\'log\').textContent=added+\' added · \'+skipped+\' skipped · \'+(files.length-count)+\' remaining\'\n }catch(e){error(e)}finally{sending=false;if(!dead){$(\'images\').value=\'\';$(\'pick\').disabled=$(\'folderButton\').disabled=false}}\n}\nif(!(\'webkitdirectory\' in $(\'folder\')))$(\'folderButton\').hidden=true;\n$(\'folderButton\').onclick=()=>$(\'folder\').click();\n$(\'folder\').onchange=()=>{\n const all=Array.from($(\'folder\').files).filter(f=>/^image\\/(jpeg|png|webp)$/.test(f.type));\n $(\'folder\').value=\'\';\n if(!all.length)return note(\'No supported images found in this folder.\',true);\n if(confirm(\'Send up to \'+Math.min(all.length,40)+\' photos from this folder and its subfolders?\'))upload(all.slice(0,40))\n};\n$(\'pick\').onclick=()=>$(\'images\').click();\n$(\'images\').onchange=()=>upload($(\'images\').files);\n$(\'drop\').ondragover=e=>{e.preventDefault();$(\'drop\').classList.add(\'over\')};\n$(\'drop\').ondragleave=()=>$(\'drop\').classList.remove(\'over\');\n$(\'drop\').ondrop=e=>{e.preventDefault();$(\'drop\').classList.remove(\'over\');upload(e.dataTransfer.files)};\n</script></body></html>\n'
 # Computer access uses a separate, short-lived HTTPS listener. The dashboard stays on loopback.
 import tempfile
 import ipaddress
@@ -5523,7 +5685,7 @@ def wifi_host():
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
             s.connect(('192.0.2.1',9))
             raw=s.getsockname()[0]
-    else:raise ValueError('Install Fire Panel V5 first.')
+    else:raise ValueError('Install Fire Panel V6 first.')
     if not raw or not any(ipaddress.ip_address(raw) in ipaddress.ip_network(block) for block in
                           ('192.168.0.0/16','10.0.0.0/8','172.16.0.0/12')):
         raise ValueError('Connect this tablet to a private Wi-Fi network first.')
@@ -5559,7 +5721,7 @@ def temporary_tls(ip):
             public,private=make_credentials(ip,jclass("local.fire.panel.PanelDevice$Identity")())
             cert.write_bytes(public);key.write_bytes(private)
         else:
-            if not shutil.which('openssl'):raise ValueError('Use the built-in V5 dashboard for computer access or install OpenSSL on this host.')
+            if not shutil.which('openssl'):raise ValueError('Use the built-in V6 dashboard for computer access or install OpenSSL on this host.')
             subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
                             '-subj','/CN=Fire Panel','-addext','subjectAltName=IP:'+ip,
                             '-keyout',str(key),'-out',str(cert)],check=True,timeout=15,capture_output=True)
@@ -5627,7 +5789,7 @@ class DeskServer(ThreadingHTTPServer):
             if ack==self.rev:self.changes={}
             return dict(ok=True,url=self.url,code=self.code,paired=bool(self.bearer),fingerprint=self.fp,
                         left=max(0,math.ceil(self.deadline-time.monotonic())),rev=self.rev,changes=self.changes.copy(),
-                        tracker=self.tracker)
+                        tracker=self.tracker,album=getattr(self,'album',''))
 
 class DeskHandler(BaseHTTPRequestHandler):
     server_version='FirePanel'
@@ -5687,7 +5849,7 @@ class DeskHandler(BaseHTTPRequestHandler):
     def photo(self,size,token):
         s=self.server
         device=panel_device()
-        if device is None:return self.deny('Use the built-in Fire Panel V5 dashboard.',400)
+        if device is None:return self.deny('Use the built-in Fire Panel V6 dashboard.',400)
         if not s.upload.acquire(False):return self.deny('Wait for the current photo to finish.',409)
         try:
             with tempfile.NamedTemporaryFile(prefix='desk-',dir=ROOT.parent) as f:
@@ -5706,6 +5868,20 @@ class DeskHandler(BaseHTTPRequestHandler):
         op=data.get('action')
         if op=='close':s.end();return dict(ok=True)
         if op=='ping':return dict(ok=True,left=max(0,math.ceil(s.deadline-time.monotonic())))
+        if op=='album':
+            if not panel_device():raise ValueError()
+            raw=data.get('url','').strip()
+            u=urlsplit(raw)
+            if u.scheme not in ('http','https') or not u.hostname or u.username or u.password or u.fragment or len(raw)>4096 or any(ord(c)<33 or c==chr(92) for c in raw):
+                return dict(ok=False,error='Use a photo or share URL without account credentials.')
+            if u.hostname in ('localhost','127.0.0.1','::1'):
+                raw=u._replace(netloc=self.client_address[0]+(':'+str(u.port) if u.port else '')).geturl()
+            if u.scheme=='http':
+                try: local=any(ipaddress.ip_address(urlsplit(raw).hostname) in ipaddress.ip_network(b) for b in ('192.168.0.0/16','172.16.0.0/12','10.0.0.0/8'))
+                except ValueError:local=False
+                if not local:return dict(ok=False,error='Use HTTPS or a private Wi-Fi address.')
+            s.album=raw
+            return dict(ok=True)
         if op=='view':
             values=clean_view(data.get('values'))
             if not values:raise ValueError()
@@ -5781,7 +5957,7 @@ def desk_action(payload):
             if command not in ('start','poll'):raise ValueError('Unknown action.')
             return desk.status(payload.get('ack'))
     except ValueError as err:return dict(ok=False,error=str(err)[:140])
-    except Exception:return dict(ok=False,error='Could not start this feature. Check Wi-Fi and install Fire Panel V5.')
+    except Exception:return dict(ok=False,error='Could not start this feature. Check Wi-Fi and install Fire Panel V6.')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -5920,7 +6096,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({'ok':False,'error':'Forbidden'},403); return
         try: length = int(self.headers.get('Content-Length', '0') or '0')
         except ValueError: length = 0
-        if not 0 < length <= (CSV_LIMIT*2 if self.path=='/api/tracker/csv' else 16384):
+        if not 0 < length <= (2*1024*1024 if self.path=='/api/profile' else CSV_LIMIT*2 if self.path=='/api/tracker/csv' else 16384):
             self._send_json({'ok':False,'error':'Invalid request'},400); return
         raw = self.rfile.read(length)
         try:
@@ -5933,6 +6109,10 @@ class Handler(BaseHTTPRequestHandler):
         if sleeping.is_set() and self.path!='/api/bedtime':
             self._send_json({'sleeping':True},423)
             return
+        if self.path=='/api/profile':
+            try:ok=save_view(payload)
+            except Exception:ok=False
+            self._send_json({'ok':ok},200 if ok else 400);return
         if self.path=='/api/computer':
             result=desk_action(payload)
             self._send_json(result,200 if result.get('ok') else 400);return
