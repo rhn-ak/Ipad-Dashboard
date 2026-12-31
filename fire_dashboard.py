@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire Dashboard v18. Run with python fire_dashboard.py.
+"""Local Fire Dashboard v18.1. Run with python fire_dashboard.py.
 The standalone server uses port 8080. Fire Panel manages its private copy on port 8787.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -44,7 +44,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = 18
+DASHBOARD_VERSION = '18.1'
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = ROOT/'downloads' if IN_PANEL else Path('/sdcard/Download')
 if IN_PANEL:DOWNLOADS.mkdir(exist_ok=True)
@@ -483,9 +483,7 @@ def calendar_control(p):
     if action!='list':
         if action=='add':
             address=str(p.get('address','')).strip()
-            u=urlsplit(address)
-            if u.scheme!='https' or u.netloc!='calendar.google.com' or not u.path.endswith('.ics') or len(address)>3000:
-                raise ValueError('Enter a Google Calendar iCal address ending in .ics.')
+            validate_calendar(address)
             if any(x['url']==address for x in rows):raise ValueError('That calendar is already connected.')
             if len(rows)>=10:raise ValueError('You can connect up to ten calendars.')
             name=str(p.get('name','')).strip()[:40] or 'Calendar '+str(len(rows)+1)
@@ -671,7 +669,7 @@ def csv_action(payload):
 def fetch(url):
     if sleeping.is_set():
         raise OSError('Bedtime mode')
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/18'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/18.1'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -787,8 +785,11 @@ def read_calendar(month=None, url=None):
     }
 
 
+def trello_snapshot():
+    return tuple(config.get(k,'') for k in ('trello_key','trello_token','trello_board'))
+
 def trello_data():
-    key, token, board = (config.get(k, '') for k in ('trello_key', 'trello_token', 'trello_board'))
+    key, token, board = trello_snapshot()
     if not all((key, token, board)):
         return {'state': 'unconfigured'}
     if not re.fullmatch(r'[A-Za-z0-9]+', board):
@@ -1189,7 +1190,7 @@ def ms_commit(record):
 def ms_token(auth, data):
     if not data.get('access_token'):
         if data.get('error') in ('invalid_grant','interaction_required'):
-            raise TodoError('Sign in again through Settings → Connections.')
+            raise TodoError('Sign in again through Settings → Advanced → Connections.')
         raise TodoError('Sign-in failed. Check public client flows, account type and app permissions.')
     fresh = dict(auth,refresh=data.get('refresh_token') or auth.get('refresh'))
     if not fresh['refresh']:
@@ -1293,8 +1294,9 @@ def ms_info():
             'name':ms_account.get('name',''),'lists':list(ms_choices)}
 
 
-def ms_command(payload, session):
+def ms_command(payload, session, active=None, pending=None):
     global ms_view, ms_last
+    flow=ms_flow if pending is None else pending
     action=payload.get('action')
     if action=='status':
         return ms_info()
@@ -1302,7 +1304,7 @@ def ms_command(payload, session):
         vault.remove(MS_FILE.name)
         ms_account.clear()
         ms_bearer.clear()
-        ms_flow.clear()
+        flow.clear()
         ms_choices.clear()
         ms_view={'state':'unconfigured'}
         ms_last=-1e9
@@ -1315,31 +1317,33 @@ def ms_command(payload, session):
         code=ms_identity(tenant,'devicecode',{'client_id':client,'scope':MS_SCOPE})
         if not code.get('user_code') or not code.get('device_code'):
             raise TodoError('Check your application ID, account type and public client setting.')
+        if active and not active():raise TodoError('Pairing closed.')
         interval=max(5,int(code.get('interval',5)))
-        ms_flow.clear()
-        ms_flow.update(session=session,auth={'client':client,'tenant':tenant},code=code['device_code'],
+        flow.clear()
+        flow.update(session=session,auth={'client':client,'tenant':tenant},code=code['device_code'],
                        interval=interval,next=time.monotonic()+interval,until=time.monotonic()+int(code['expires_in']))
         return {'ok':True,'code':code['user_code'],'delay':interval}
     if action=='cancel':
-        if session==ms_flow.get('session'):
-            ms_flow.clear()
+        if session==flow.get('session'):
+            flow.clear()
         return ms_info()
     if action=='poll':
         now=time.monotonic()
-        if ms_flow.get('session')!=session or now>=ms_flow.get('until',0):
+        if flow.get('session')!=session or now>=flow.get('until',0):
             raise TodoError('Code expired. Start sign-in again.')
-        if now < ms_flow['next']:
-            return {'ok':True,'delay':ms_flow['interval']}
-        auth=ms_flow['auth']
-        result=ms_identity(auth['tenant'],'token',{'client_id':auth['client'],'device_code':ms_flow['code'],
+        if now < flow['next']:
+            return {'ok':True,'delay':flow['interval']}
+        auth=flow['auth']
+        result=ms_identity(auth['tenant'],'token',{'client_id':auth['client'],'device_code':flow['code'],
             'grant_type':'urn:ietf:params:oauth:grant-type:device_code'})
+        if active and not active():raise TodoError('Pairing closed.')
         if result.get('error') in ('authorization_pending','slow_down'):
             if result['error']=='slow_down':
-                ms_flow['interval']+=5
-            ms_flow['next']=time.monotonic()+ms_flow['interval']
-            return {'ok':True,'delay':ms_flow['interval']}
-        ms_flow.clear()
-        if not valid_session(session):
+                flow['interval']+=5
+            flow['next']=time.monotonic()+flow['interval']
+            return {'ok':True,'delay':flow['interval']}
+        flow.clear()
+        if not valid_session(session) or (active and not active()):
             raise TodoError('Unlock Settings and sign in again.')
         ms_token(auth,result)
         ms_choices.clear()
@@ -1390,10 +1394,11 @@ def ms_command(payload, session):
     raise TodoError('Unknown To Do action.')
 
 
-def ms_request(payload):
+def ms_request(payload,active=None,pending=None):
     session=str(payload.get('token',''))
     try:
         with ms_lock:
+            if active and not active():raise TodoError('Pairing closed.')
             if payload.get('action') not in ('add','complete') and not valid_session(session):
                 return {'ok':False,'error':'Unlock Settings first.'},403
             if payload.get('action')=='sync_done':
@@ -1406,7 +1411,7 @@ def ms_request(payload):
                     if not flag:ms_view=dict(ms_view,tasks=[x for x in ms_view.get('tasks',[]) if not x.get('done')])
                     ms_last=-1e9
                 return {'ok':True,'todo':dict(ms_view,sync_done=flag)},200
-            result=ms_command(payload,session)
+            result=ms_command(payload,session,active,pending)
             if 'todo' in result:result['todo']=dict(result['todo'],sync_done=bool(config.get('sync_done')))
         if payload.get('action') in ('poll','select','lists') and result.get('connected'):
             threading.Thread(target=ms_sync,daemon=True).start()
@@ -1452,14 +1457,9 @@ def google_settings(p):
             google_account.clear();google_flow.clear()
             google_view={'state':'unconfigured'}
         elif action=='start':
-            client=str(p.get('client','')).strip()
-            secret=str(p.get('secret','')).strip()
-            if not re.fullmatch(r'[a-zA-Z0-9_-]{5,160}\.apps\.googleusercontent\.com',client) or not 6<=len(secret)<=300:
-                raise ValueError('Enter your web client ID and secret.')
+            flow=google_begin(p)
             google_flow.clear()
-            google_flow.update(client_id=client,client_secret=secret,state=secrets.token_urlsafe(28),
-                               verifier=secrets.token_urlsafe(48),until=time.monotonic()+300,
-                               ticket=secrets.token_hex(6),session=p['token'])
+            google_flow.update(flow)
             return dict(ok=True,url=ORIGIN+'/google/start?key='+google_flow['ticket'])
         return dict(ok=True,connected=bool(google_account.get('refresh')))
 
@@ -1474,18 +1474,37 @@ def google_login(url):
         if url.startswith('/google/start?'):
             if not f.get('ticket') or not hmac.compare_digest(query.get('key',[''])[0],f['ticket']):raise ValueError()
             f.pop('ticket')
-            challenge=base64.urlsafe_b64encode(hashlib.sha256(f['verifier'].encode()).digest()).decode().rstrip('=')
-            return 'https://accounts.google.com/o/oauth2/v2/auth?'+urlencode(dict(
-                client_id=f['client_id'],scope=GSCOPE,redirect_uri=GCALLBACK,response_type='code',
-                access_type='offline',prompt='consent',state=f['state'],code_challenge_method='S256',code_challenge=challenge))
+            return google_authorize(f,GCALLBACK)
         if 'ticket' in f or not secrets.compare_digest(f['state'],query.get('state',[''])[0]):raise ValueError()
         flow=f.copy();f.clear()
+    google_exchange(flow,query['code'][0],GCALLBACK)
+
+
+def google_begin(p):
+    client=str(p.get('client','')).strip()
+    secret=str(p.get('secret','')).strip()
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{5,160}\.apps\.googleusercontent\.com',client) or not 6<=len(secret)<=300:
+        raise ValueError('Enter your web client ID and secret.')
+    return dict(client_id=client,client_secret=secret,state=secrets.token_urlsafe(28),
+                       verifier=secrets.token_urlsafe(48),until=time.monotonic()+300,
+                       ticket=secrets.token_hex(6),session=p['token'])
+
+def google_authorize(f,redirect):
+    challenge=base64.urlsafe_b64encode(hashlib.sha256(f['verifier'].encode()).digest()).decode().rstrip('=')
+    return 'https://accounts.google.com/o/oauth2/v2/auth?'+urlencode(dict(
+        client_id=f['client_id'],scope=GSCOPE,redirect_uri=redirect,response_type='code',
+        access_type='offline',prompt='consent',state=f['state'],code_challenge_method='S256',code_challenge=challenge))
+
+def google_exchange(flow,code,redirect,active=None):
+    global google_last,google_view
     creds=dict(client_id=flow['client_id'],client_secret=flow['client_secret'])
-    result=google_http(**creds,code=query['code'][0],code_verifier=flow['verifier'],
-                       grant_type='authorization_code',redirect_uri=GCALLBACK)
+    result=google_http(**creds,code=code,code_verifier=flow['verifier'],
+                       grant_type='authorization_code',redirect_uri=redirect)
     if not result.get('refresh_token') or GSCOPE not in result.get('scope',GSCOPE).split():raise ValueError()
     with google_lock:
-        if not valid_session(flow['session']) or sleeping.is_set() or google_flow:raise ValueError()
+        if google_flow and (time.monotonic()>google_flow.get('until',0) or not valid_session(google_flow.get('session',''))):
+            google_flow.clear()
+        if not valid_session(flow['session']) or sleeping.is_set() or google_flow or (active and not active()):raise ValueError()
         creds.update(refresh=result['refresh_token'])
         save_json(GFILE,creds)
         google_account.clear();google_account.update(creds)
@@ -1530,6 +1549,10 @@ def google_sync(force=False):
     finally:google_busy.release()
 
 
+def source_snapshot(name):
+    if name=='calendar':return calendars()
+    if name=='trello':return trello_snapshot()
+
 def source_due(name, force=False):
     # Called under lock, checked again in the worker in case of competing clients.
     return (not sleeping.is_set() and name not in busy and
@@ -1541,12 +1564,12 @@ def update(name, force=False):
         if not source_due(name, force):
             return
         busy.add(name)
-        snapshot=calendars() if name=='calendar' else None
+        snapshot=source_snapshot(name)
         last[name] = time.monotonic()
     try:
         result = fn()
         with lock:
-            if name=='calendar' and snapshot!=calendars():return
+            if snapshot!=source_snapshot(name):return
             if result['state'] == 'ok':
                 result['updated'] = dt.datetime.now().astimezone().strftime('%d %b %H:%M')
                 cache[name] = result
@@ -1554,6 +1577,7 @@ def update(name, force=False):
             results[name] = result
     except Exception:
         with lock:
+            if snapshot!=source_snapshot(name):return
             results[name] = dict(cache[name], state='stale') if name in cache else {'state': 'error'}
     finally:
         with lock:
@@ -6675,7 +6699,7 @@ sync(true);
 return;
 }
 add(info, 'p', 'For tasks created with the Task option in Google Calendar, enable the Google Tasks API in Google Cloud. Create a Web application OAuth client. Register this exact redirect URI.', 'note');
-add(info, 'code', 'http://127.0.0.1:8080/google/callback');
+add(info, 'code', 'http://127.0.0.1:' + (location.port || '8080') + '/google/callback');
 var client = field(info, 'Client ID', 'text', 'googleClient', '…apps.googleusercontent.com');
 var secret = field(info, 'Client secret', 'password', 'googleSecret', 'Saved on this device only');
 var status = add(info, 'div', undefined, 'note');
@@ -8035,6 +8059,7 @@ interval,
 misses = 0,
 ack = 0,
 tracker = 0,
+links = 0,
 busy = false,
 stamp = 0,
 gen = 0;
@@ -8071,7 +8096,7 @@ running = false;
 busy = false;
 gen++;
 add(card, 'h3', 'Connect a computer');
-add(card, 'p', 'Use the browser to send photos, exchange tracker CSVs or change settings.', 'note');
+add(card, 'p', 'Use the browser to link accounts and calendars, send photos, manage tracker CSVs or change settings.', 'note');
 add(card, 'p', 'Access ends when you leave this page, lock Settings or enter Bedtime. The maximum time is five minutes.', 'note');
 var methodRow = add(card, 'div', undefined, 'option');
 add(methodRow, 'strong', 'Browser connection');
@@ -8082,7 +8107,7 @@ hint.textContent = v === 'usb' ? 'Plug the tablet into the PC. Run FirePanel_Con
 }
 segments(methodRow, [['wifi', 'Wi-Fi'], ['usb', 'USB cable']], transport, select, 'Browser connection');
 select(transport);
-var start = button(card, 'Start computer access', 'btn primary', function () {
+var start = button(card, text ? 'Restart computer access' : 'Start computer access', 'btn primary', function () {
 if (!present() || busy) return;
 methodRow.style.display = 'none';
 busy = true;
@@ -8093,7 +8118,7 @@ var n = ++gen;
 var view = {
 theme: document.documentElement.getAttribute('data-theme') || 'Graphite'
 };
-['noticeClose', 'noticeSeconds', 'clock', 'dateStyle', 'navStyle', 'barStyle', 'layout', 'marks', 'battery', 'layer', 'radius', 'temp', 'wind', 'startup', 'agenda'].forEach(function (k) {
+['noticeClose', 'noticeSeconds', 'clock', 'dateStyle', 'navStyle', 'barStyle', 'layout', 'marks', 'battery', 'layer', 'radius', 'temp', 'wind', 'startup', 'agenda', 'taskSource', 'trelloToday', 'weekStart'].forEach(function (k) {
 view[k] = pref[k];
 });
 saveJson('/api/computer', {
@@ -8113,7 +8138,7 @@ rest(r.error || 'Could not open the connection.');
 return;
 }
 ack = 0;
-tracker = 0;
+tracker = links = 0;
 misses = 0;
 running = true;
 renderConnection(r);
@@ -8123,6 +8148,14 @@ status.textContent = text || 'Computer access is off.';
 card.appendChild(status);
 }
 function receive(res) {
+if (res.links > links) {
+links=res.links;
+monthGeneration++;
+monthViews={};monthPending={};
+delete data.calendar;delete data.trello;delete data.google;delete data.todo;
+sync(true);
+status.textContent='Connections updated.';
+}
 if (res.tracker > tracker) {
 tracker = res.tracker;
 sync(true);
@@ -8177,6 +8210,19 @@ var note = add(card, 'p', '', 'note'),
 code = add(card, 'div', '', 'pair-code');
 var end = button(card, 'Stop access', 'btn desk-stop', stop);
 card.insertBefore(end, timer);
+var fresh=button(card,'New code','btn small',function(){
+if(!running||!present()||fresh.disabled)return;
+fresh.disabled=true;
+var n=++gen;
+busy=true;
+saveJson('/api/computer',{action:'renew',token:token,ack:ack},function(res){
+if(n!==gen||!running)return;
+busy=false;
+fresh.disabled=false;
+update(res);
+});
+});
+card.insertBefore(fresh,details);
 card.appendChild(status);
 var pending = '',
 review = button(card, 'Review photo source', 'btn primary', function () {
@@ -8188,6 +8234,11 @@ panelBridge.reviewAlbum(link);
 });
 review.style.display = 'none';
 function update(res) {
+if (!res.paired) {
+pending='';
+review.style.display='none';
+if (code.hidden) status.textContent='New code ready. Enter it on your computer.';
+}
 if (res.album && panelBridge && panelBridge.reviewAlbum) {
 pending = res.album;
 review.style.display = '';
@@ -8204,11 +8255,11 @@ if (panelBridge && panelBridge.pairingVisible && Date.now() - lastPulse > 8000) 
 panelBridge.pairingVisible();
 lastPulse = Date.now();
 }
-note.textContent = res.paired ? 'Connected  ·  One computer' : '2   Enter this one-time code';
+note.textContent = res.paired ? 'Connected  ·  One computer with access to Connections' : '2   Enter this one-time code';
 code.textContent = res.paired ? '' : res.code.slice(0, 3) + ' ' + res.code.slice(3);
 code.hidden = res.paired;
 if (!status.textContent) status.textContent = res.paired ? 'Changes apply on this tablet.' : 'Waiting for a computer…';
-if (res.paired && status.textContent === 'Waiting for a computer…') status.textContent = 'Connected. Changes apply on this tablet.';
+if (res.paired && (status.textContent === 'Waiting for a computer…' || status.textContent.indexOf('New code ready')===0)) status.textContent = 'Connected. Changes apply on this tablet.';
 }
 function tickTime() {
 var left = Math.max(0, Math.ceil((stamp - Date.now()) / 1000));
@@ -8420,7 +8471,7 @@ request(dirty ? 'savecheck' : 'check');
 var releases = add(wrap, 'div', undefined, 'release-pair');
 var dash = add(releases, 'div', undefined, 'release-line'),
 dashText = add(dash, 'div');
-add(dashText, 'strong', 'Dashboard · v18');
+add(dashText, 'strong', 'Dashboard · v18.1');
 var status = add(dashText, 'div', '', 'gh-status');
 status.setAttribute('role', 'status');
 var install = button(dash, 'Review', 'btn', function () {
@@ -8469,7 +8520,7 @@ var note = panelIssue || 'Check GitHub to find an app update.';
 if (panel) {
 var size = (panel.size / 1048576).toFixed(1) + ' MB';
 note = ready ? 'v' + panel.version + ' · ' + panel.label + ' · ' + size : 'Up to date · build ' + build;
-if (!build && panel.build < 14) note = 'Earlier build on GitHub. Upload FirePanel_V7.apk to enable app updates.';
+if (!build && panel.build < 14) note = 'Earlier build on GitHub. Upload FirePanel_V7.1.apk to enable app updates.';
 if (ready && !nativeInstall) note += panel.bootstrap ? ' · Open the saved APK once to enable in-app updates.' : ' · Open the signed Fire Panel APK from Downloads to update this viewer.';
 if (panelIssue) note += ' · ' + panelIssue;
 }
@@ -8518,7 +8569,7 @@ var forget = add(forgetLine, 'input');
 forget.type = 'checkbox';
 add(forgetLine, 'span', 'Remove saved token');
 var resolved = add(access, 'p', '', 'note');
-add(access, 'p', 'Attach FirePanel.apk or FirePanel_V7.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch. Cleanup keeps the two newest verified downloads per product in Downloads and FileTransfer.', 'note');
+add(access, 'p', 'Attach FirePanel.apk or FirePanel_V7.1.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch. Cleanup keeps the two newest verified downloads per product in Downloads and FileTransfer.', 'note');
 add(access, 'p', 'For private repositories, use a fine-grained token limited to this repository with Contents set to Read-only. It stays in private Termux storage.', 'note');
 var row = add(wrap, 'div', undefined, 'gh-end');
 var hint = add(row, 'div', undefined, 'note');
@@ -8841,7 +8892,7 @@ Device: [
 Advanced: [
 ['Native','App','Open app settings','Fire Panel, camera and startup'],
 ['PIN','PIN','PIN & lock','Access, timeout and security'],
-['Computer','Advanced','Connect a computer','Temporary Wi-Fi or USB access'],
+['Computer','Advanced','Connect a computer','Link services, transfer files and edit settings'],
 ['Connections','Connections','Connections','Calendars, tasks and Trello'],
 ['Updates','Updates','Updates','Dashboard, app and Fire OS'],
 ['Tracker','Tracker','Tracker data','Preview and import CSV files'],
@@ -9446,17 +9497,62 @@ nav button{background:transparent;border-color:transparent;color:var(--muted)}na
 #review{background:var(--panel2);padding:18px;border-radius:15px;margin-top:15px}
 #review label{display:block;margin-bottom:12px}
 #review input{width:19px;height:19px;vertical-align:middle;accent-color:var(--blue)}
-#expired{text-align:center;max-width:520px;margin:16vh auto}
+#expired{text-align:center;max-width:510px;margin:12vh auto}
+#expired summary{cursor:pointer;color:var(--blue);margin-top:22px}
+#newAddress{width:100%;margin-bottom:12px;cursor:text}
+#reconnect{min-width:190px}
 [hidden]{display:none!important}
 @media(max-width:780px){.columns{grid-template-columns:1fr}main{padding:0 12px}section,.card{padding:17px}header{font-size:17px}nav button{padding:10px}h1{font-size:26px}}
 ''' + DEVICE_CSS + r'''
+.link-grid{display:grid;grid-template-columns:minmax(258px,1fr) minmax(0,2fr);gap:18px;align-items:start}
+.services{padding:20px 15px}
+.services h2,.services p{padding:0 7px}
+.services p,.privacy{font-size:14px}
+#services{display:grid;gap:6px}
+#services button{background:transparent;display:flex;align-items:center;gap:12px;text-align:left;border-color:transparent;padding:12px 10px}
+#services button[aria-pressed=true]{background:var(--blue2);border-color:var(--outline)}
+#services button:hover{border-color:var(--outline)}
+#services svg{color:var(--navIcon)}
+#services [aria-pressed=true] svg{color:var(--activeIcon)}
+#services b,#services span{display:block;overflow-wrap:anywhere}
+#services b{font-size:15px}
+#services span span{font-size:13px;font-weight:500;color:var(--muted)}
+#connections section{min-width:0}
+.editor label:not(.fp-row){display:block;font-size:14px;font-weight:600;margin:16px 0}
+.editor input:not([type=checkbox]),.editor select{display:block;width:100%;min-width:0;margin-top:6px;font-size:16px;cursor:text}
+.editor select{cursor:pointer}
+.editor a,.editor summary{color:var(--blue);cursor:pointer;text-underline-offset:3px}
+.editor details{margin:18px 0}
+.editor .line{margin:16px 0;justify-content:space-between}
+.editor .pick{color:var(--text);text-decoration:none}
+.editor button{font-size:15px}
+.editor .fp-row{margin:16px 0}
+.editor code,#msCode{display:block;padding:10px 12px;background:var(--panel2);border-radius:9px;overflow-wrap:anywhere;user-select:all}
+#msCode{letter-spacing:.15em;font-size:24px;text-align:center}
+#serviceNotice{padding:10px 14px;border-radius:10px;background:var(--panel2);color:var(--good);margin-bottom:20px}
+#serviceNotice[data-error=true]{color:var(--danger)}
+#feeds .line{padding:8px 0;margin:0;border-bottom:1px solid var(--line)}
+#feeds b{overflow-wrap:anywhere}
+#feeds button{padding:7px 12px}
+.privacy{margin:16px 4px}
+@media(max-width:780px){.link-grid{grid-template-columns:minmax(0,1fr)}#services{grid-template-columns:repeat(2,minmax(0,1fr))}#services button{padding:9px;gap:7px}#services svg{width:18px}.services p{margin-bottom:10px}}
+@media(max-width:440px){#services svg{display:none}#services b{font-size:14px}#services button{padding:6px}.editor code{font-size:13px}}
+
 </style></head><body><main>
 <header><svg width="33" height="33" viewBox="0 0 32 32" stroke="currentColor" fill="none" stroke-width="2"><rect x="2" y="5" width="28" height="22" rx="5"/><path d="M8 11h9v10H8zM21 12h4m-4 4h4m-4 4h4"/></svg><b class="grow">Fire Panel</b><span id="time">Local connection</span><button id="stop" hidden>Disconnect</button></header>
-<section id="pair"><small>COMPUTER ACCESS</small><h1>Connect to your tablet</h1><p>Enter the six digits shown in Advanced settings. Keep that screen open.</p>
-<input id="code" aria-label="One-time code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000" autofocus><button class="primary" id="connect">Connect</button><p id="error" role="alert"></p></section>
-<section hidden id="expired"><h2>Connection closed</h2><p>Start a new session from Advanced settings on the tablet.</p></section>
+<section id="pair"><small>COMPUTER ACCESS</small><h1>Connect to your tablet</h1><p>Enter the six digits shown in Connect a computer. Keep that screen open.</p>
+<input id="code" aria-label="One-time code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000" autofocus><button class="primary" id="connect">Connect</button><p id="error" role="alert"></p><button id="retryPair" hidden>Reconnect</button></section>
+<section hidden id="expired">
+<small>COMPUTER ACCESS</small><h1 id="closedTitle">Connection closed</h1>
+<p id="retryHint" role="status">If the tablet is still sharing, reconnect for a fresh code. Otherwise tap Restart computer access on the tablet first.</p>
+<button class="primary" id="reconnect">Reconnect</button>
+<details><summary>Address changed or certificate renewed?</summary>
+<p>Use the exact HTTPS address shown on the tablet. Check the new certificate fingerprint before entering the code.</p>
+<input id="newAddress" type="url" autocomplete="off" aria-label="Tablet URL">
+<button id="openAddress">Open tablet URL</button></details>
+</section>
 <div hidden id="work">
-<nav><button data-page="photos" class="active">Photos</button><button data-page="tracker">Tracker</button><button data-page="settings">Settings</button></nav>
+<nav><button data-page="photos" class="active">Photos</button><button data-page="tracker">Tracker</button><button data-page="connections">Connections</button><button data-page="settings">Settings</button></nav>
 <div id="message" role="status"></div>
 <div id="photos" class="columns">
 <section><small>PHOTO MEMORIES</small><h1>Send to the slideshow</h1><p>Choose several photos at once. The browser makes smaller copies before sending them to the tablet.</p>
@@ -9474,7 +9570,89 @@ nav button{background:transparent;border-color:transparent;color:var(--muted)}na
 2026-01-01,blue
 2026-01-02,red</pre></section>
 </div>
-<div id="settings" class="columns" hidden><section><h2>Dashboard</h2><p>Changes sync while Advanced stays open.</p><div id="display"></div></section><section><h2>Battery and idle display</h2><div id="power"></div></section></div>
+<div id="connections" hidden>
+ <div class="link-grid">
+  <section class="services">
+   <h2>Connections</h2>
+   <p>Manage what appears on your tablet.</p>
+   <div id="services"></div>
+  </section>
+  <section class="editor">
+   <div id="serviceNotice" role="status" hidden></div>
+   <div id="calendarPane">
+    <small>CALENDAR &amp; SCHEDULE</small><h1>Google Calendars</h1>
+    <p>Combine up to ten calendars. Events appear in your schedule, Month, Week and Timeline.</p>
+    <div id="feeds"></div>
+    <form id="newCalendar" autocomplete="off">
+     <label>Calendar name<input id="feedName" maxlength="40" placeholder="Family, school or work"></label>
+     <label>Secret iCal address<input id="feedAddress" type="password" required maxlength="3000" placeholder="https://calendar.google.com/…/basic.ics"></label>
+     <details><summary>Where do I find this address?</summary><p>In Google Calendar on your computer, open Settings, select your calendar and choose Integrate calendar. Copy the secret address in iCal format. A public iCal address also works.</p></details>
+     <button class="primary">Add calendar</button>
+    </form>
+   </div>
+   <div id="boardPane" hidden>
+    <small>BOARD &amp; CARDS</small><h1>Trello</h1>
+    <p id="boardHint">Show your open lists and cards. Choose whether dated cards appear in Today’s tasks under Task sources.</p>
+    <form id="newBoard" autocomplete="off">
+     <label>Board link or ID<input id="boardRef" maxlength="1024" required placeholder="https://trello.com/b/…"></label>
+     <label>API key<input id="boardKey" type="password" maxlength="512"></label>
+     <label>Read-only token<input id="boardToken" type="password" maxlength="512"></label>
+     <details><summary>Where do I get a key and token?</summary><p>Open the <a href="https://trello.com/power-ups/admin" target="_blank" rel="noopener noreferrer">Trello Power-Up admin page</a> and select your Power-Up’s API key. Use a token with read access to this board. Your Trello password is never needed.</p><a id="authorizeTrello" hidden target="_blank" rel="noopener noreferrer">Request a read-only token from Trello</a></details>
+     <div class="line"><button class="primary" id="verifyBoard">Check and connect</button><button type="button" id="removeBoard" hidden>Disconnect Trello</button></div>
+    </form>
+   </div>
+   <div id="msPane" hidden>
+    <small>TODAY’S TASKS</small><h1>Microsoft To Do</h1>
+    <form id="newMS" autocomplete="off">
+     <p>Sign in through Microsoft and choose the list for your dashboard.</p>
+     <label>Application (client) ID<input id="msID" required maxlength="36" placeholder="Your Microsoft app registration ID"></label>
+     <details><summary>One-time setup and directory</summary><p>Register an app in <a href="https://entra.microsoft.com/" target="_blank" rel="noopener noreferrer">Microsoft Entra</a>. Enable public client flows and add delegated Microsoft Graph Tasks.ReadWrite. Copy the application ID from Overview. No secret is needed.</p>
+      <label>Directory ID (optional)<input id="msTenant" maxlength="36" placeholder="common"></label></details>
+     <button class="primary">Start Microsoft sign-in</button>
+    </form>
+    <div id="msWait" hidden>
+     <p>Enter this code on Microsoft’s sign-in page. Only approve a request you started here.</p>
+     <strong id="msCode"></strong>
+     <div class="line"><a class="pick" href="https://microsoft.com/devicelogin" target="_blank" rel="noopener noreferrer">Open Microsoft</a><button id="cancelMS">Cancel sign-in</button></div>
+    </div>
+    <div id="msLinked" hidden>
+     <label>Task list<select id="msLists"></select></label>
+     <div class="line"><button class="primary" id="useList">Use this list</button><button id="reloadLists">Refresh lists</button></div>
+     <label class="fp-row">Sync check-offs to Microsoft<input id="syncDone" type="checkbox"></label>
+     <p>When enabled, checking or reopening a task on the tablet also changes Microsoft To Do.</p>
+     <button id="removeMS">Disconnect Microsoft</button>
+    </div>
+   </div>
+   <div id="googlePane" hidden>
+    <small>TODAY’S TASKS</small><h1>Google Tasks</h1>
+    <p>Show dated Google tasks. Check-offs stay on the dashboard.</p>
+    <form id="newGoogle" autocomplete="off">
+     <p>Enable Google Tasks API in Google Cloud. Create a Web application OAuth client with this exact redirect URI.</p>
+     <code>http://127.0.0.1:8765/google/callback</code>
+     <label>Google client ID<input id="googleID" required maxlength="190" placeholder="…apps.googleusercontent.com"></label>
+     <label>Google client secret<input id="googleSecret" type="password" required maxlength="300"></label>
+     <p>The one-time helper uses Python 3 on this computer to receive the Google sign-in result. It closes after sign-in.</p>
+     <button class="primary">Download sign-in helper</button>
+    </form>
+    <div id="googleWait" hidden><p>Run FirePanel_Google.py with Python 3, then approve Google Tasks access in your browser. Keep this page and the tablet’s pairing page open.</p>
+     <p>Waiting for Google…</p><button id="cancelGoogle">Cancel Google sign-in</button></div>
+    <button id="removeGoogle" hidden>Disconnect Google Tasks</button>
+   </div>
+   <div id="tasksPane" hidden>
+    <small>HOME</small><h1>Task sources</h1>
+    <p>Choose which dated tasks to show on Home. Calendar events stay in Today’s schedule.</p>
+    <form id="sourceForm">
+     <label>Show tasks from<select id="sourceChoice"><option value="both">Microsoft and Google</option><option value="ms">Microsoft To Do</option><option value="google">Google Tasks</option></select></label>
+     <label class="fp-row">Include dated Trello cards<input type="checkbox" id="showTrello"></label>
+     <button class="primary">Save task sources</button>
+    </form>
+   </div>
+  </section>
+ </div>
+ <p class="privacy">Use a trusted computer. Your browser cannot retrieve saved keys, tokens or private calendar links. Disconnect when finished.</p>
+</div>
+
+<div id="settings" class="columns" hidden><section><h2>Dashboard</h2><p>Changes sync while Connect a computer stays open.</p><div id="display"></div></section><section><h2>Battery and idle display</h2><div id="power"></div></section></div>
 </div></main><script>
 'use strict';
 ''' + DEVICE_FORM + r'''
@@ -9482,15 +9660,53 @@ nav button{background:transparent;border-color:transparent;color:var(--muted)}na
 const $=id=>document.getElementById(id);
 let token='',dead=false,deadline=0,task=null,pendingCSV=null,connected=false;
 function note(msg,bad=false){$('message').textContent=msg;$('message').style.color=bad?'var(--danger)':'var(--good)'}
-function expire(){
- if(dead)return;dead=true;token='';pendingCSV=null;clearInterval(task);
- $('time').textContent='Offline';$('pair').remove();$('stop').hidden=true;$('work').remove();$('expired').hidden=false
+let renewal='';
+function expire(failed=false){
+ if(dead)return;
+ clearTimeout(probe);clearSecrets();links=null;dead=true;token='';pendingCSV=null;clearInterval(task);
+ $('time').textContent='Offline';$('pair').remove();$('stop').hidden=true;$('work').remove();
+ if(failed)$('closedTitle').textContent='Connection interrupted';
+ $('newAddress').value=location.origin;
+ $('expired').hidden=false;$('reconnect').focus()
 }
+async function reconnect(){
+ if(!dead)expire(true);
+ const btn=$('reconnect'),hint=$('retryHint');
+ btn.disabled=true;hint.textContent='Checking the tablet…';
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6000);
+ const opts={cache:'no-store',credentials:'omit',redirect:'error',signal:controller.signal};
+ try{
+  if(renewal){
+   const reset=await fetch('/renew',{...opts,method:'POST',headers:{Authorization:renewal}});
+   if(reset.ok||reset.status===403)renewal='';
+   else throw Error();
+  }
+  const health=await fetch('/health',opts);
+  if(!health.ok||await health.text()!=='fire-panel-ready')throw Error();
+  location.reload();
+ }catch(e){
+  hint.textContent='Tablet unavailable. Open Advanced → Connect a computer and start or restart access. Use Open tablet URL below if the address or certificate changed.';
+  $('expired').querySelector('details').open=true;
+ }finally{clearTimeout(timer);btn.disabled=false}
+}
+$('reconnect').onclick=$('retryPair').onclick=reconnect;
+$('openAddress').onclick=()=>{
+ try{
+  const u=new URL($('newAddress').value.trim());
+  if(u.protocol!=='https:'||u.username||u.password||u.pathname!=='/'||u.search||u.hash||
+     !/^(?:127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(u.hostname))throw Error();
+  location.assign(u.origin+'/');
+ }catch(e){$('retryHint').textContent='Enter the private HTTPS address and port exactly as shown on your tablet.'}
+};
 async function send(path,obj){
  if(dead)throw Error('Closed');
  const headers={'Content-Type':path==='/photo'?'application/octet-stream':'application/json'};
  if(token)headers.Authorization=token;
- const res=await fetch(path,{method:'POST',headers,body:path==='/photo'?obj:JSON.stringify(obj),cache:'no-store',credentials:'omit',redirect:'error'});
+ const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),obj.action==='ping'||path==='/pair'?4500:45000);
+ let res;
+ try{res=await fetch(path,{method:'POST',headers,body:path==='/photo'?obj:JSON.stringify(obj),cache:'no-store',credentials:'omit',redirect:'error',signal:ctrl.signal})}
+ finally{clearTimeout(timer)}
+ if(dead)throw Error('Closed');
  if(res.status===403){expire();throw Error('Closed')}
  const data=await res.json();
  if(!res.ok||!data.ok)throw Error(data.error||'Try again.');
@@ -9521,7 +9737,7 @@ const displayRows=[
  ['temp','Temperature','C F','°C|°F'],['wind','Wind speed','km/h m/s mph']];
 function drawDevice(device){
  if(!device){
-  $('power').textContent='Use Fire Panel V6 for battery controls.';$('photos').hidden=true;
+  $('power').textContent='Use the built-in dashboard for battery controls.';$('photos').hidden=true;
   document.querySelector('[data-page=photos]').hidden=true;
   document.querySelector('[data-page=tracker]').click();return
  }
@@ -9533,6 +9749,8 @@ function drawDevice(device){
  deviceForm($('power'),device,change,'battery')
 }
 function draw(state){
+ $('sourceChoice').value=state.view.taskSource||'both';
+ $('showTrello').checked=state.view.trelloToday!=='hide';
  drawDevice(state.device);
  for(const [key,label,values,labels] of displayRows){
   const row=document.createElement('label'),select=document.createElement('select');
@@ -9546,6 +9764,152 @@ function draw(state){
   }
  }
 }
+// Keep provider state in the paired page only. No credentials go in browser storage.
+const services=[
+ ['calendar','Google Calendars','M3 6h18v15H3z M3 11h18 M8 3v5 M16 3v5 M8 15h2 M14 15h2'],
+ ['board','Trello','M3 3h18v18H3z M8 8v8 M15 8v4'],
+ ['ms','Microsoft To Do','M3 12l6 6L21 5'],
+ ['google','Google Tasks','M21 12a9 9 0 1 1-6-8 M8 11l4 4 9-11'],
+ ['tasks','Task sources','M3 6h18 M3 12h18 M3 18h18 M8 4v4 M16 10v4 M10 16v4']
+];
+let currentService='calendar',links=null,editing=false,waiting='',probe;
+function selectService(id){
+ if(editing||waiting&&id!==waiting)return;
+ if(currentService!==id)clearSecrets();
+ currentService=id;
+ for(const [k] of services){
+  $(k+'Pane').hidden=k!==id;
+  $('service-'+k).setAttribute('aria-pressed',String(k===id));
+ }
+ if(!waiting)report('');
+}
+function clearSecrets(){
+ for(const field of document.querySelectorAll('#connections input[type=password]'))field.value='';
+ $('authorizeTrello').removeAttribute('href');
+ $('authorizeTrello').hidden=true;
+}
+function report(message,bad=false){
+ if(dead)return;
+ const banner=$('serviceNotice');
+ banner.hidden=!message;banner.textContent=message;banner.dataset.error=String(bad);
+}
+for(const [id,title,path] of services){
+ const b=document.createElement('button');
+ b.id='service-'+id;
+ b.setAttribute('aria-label',title);
+ b.innerHTML='<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+path+'"/></svg>';
+ const copy=document.createElement('span'),name=document.createElement('b'),state=document.createElement('span');
+ name.textContent=title;state.id='status-'+id;copy.append(name,state);b.append(copy);
+ b.onclick=()=>selectService(id);
+ $('services').append(b);
+}
+function drawLinks(info){
+ links=info;
+ const ms=info.microsoft,feeds=info.calendars;
+ const values={calendar:feeds.length+' of 10 linked',board:info.trello?'Linked':'Set up board',
+  ms:ms.connected?'Linked':'Sign in',google:info.google?'Linked':'Sign in',tasks:'Home preferences'};
+ for(const [id] of services)$('status-'+id).textContent=values[id];
+ $('feeds').replaceChildren();
+ for(const entry of feeds){
+  const row=document.createElement('div'),name=document.createElement('b'),remove=document.createElement('button');
+  row.className='line';name.textContent=entry.name;remove.textContent='Remove';
+  remove.onclick=()=>{if(confirm('Remove '+entry.name+' from the dashboard?'))saveLink('calendar-remove',{id:entry.id},'Calendar removed.')};
+  row.append(name,remove);$('feeds').append(row);
+ }
+ $('newCalendar').hidden=feeds.length>=10;
+ $('boardRef').value=info.board||'';
+ for(const id of ['boardKey','boardToken']){
+  $(id).required=!info.trello;
+  $(id).placeholder=info.trello?'Leave blank to keep the saved value':'Required';
+ }
+ $('verifyBoard').textContent=info.trello?'Check and save':'Check and connect';
+ $('removeBoard').hidden=!info.trello;
+ $('newMS').hidden=ms.connected||waiting==='ms';
+ $('msLinked').hidden=!ms.connected;
+ $('msWait').hidden=waiting!=='ms';
+ $('msLists').replaceChildren();
+ for(const item of ms.lists)$('msLists').add(new Option(item.name,item.id,false,item.id===ms.selected));
+ if(!ms.lists.length&&ms.name)$('msLists').add(new Option(ms.name,ms.selected));
+ $('syncDone').checked=info.syncDone;
+ $('newGoogle').hidden=info.google||waiting==='google';
+ $('googleWait').hidden=waiting!=='google';
+ $('removeGoogle').hidden=!info.google;
+}
+function enableLinks(){
+ for(const el of document.querySelectorAll('#connections input,#connections select,#connections button')){
+  el.disabled=editing||(!links&&!el.id.startsWith('service-'))||!!waiting&&el.id.startsWith('service-');
+ }
+ if(!editing&&!dead)$('useList').disabled=!$('msLists').value;
+}
+function waitFor(kind,delay){
+ waiting=kind;
+ drawLinks(links);enableLinks();
+ clearTimeout(probe);
+ probe=setTimeout(()=>{if(!dead&&waiting===kind)saveLink(kind+'-poll',{},'Account linked.')},delay*1000);
+}
+async function saveLink(operation,values={},message=''){
+ if(dead||editing)return;
+ editing=true;enableLinks();
+ if(!operation.endsWith('-poll'))report(operation==='status'?'Loading connections…':'Checking…');
+ try{
+  const res=await action('connections',{operation,...values});
+  if(dead)return;
+  if(res.delay){
+   if(res.code)$('msCode').textContent=res.code;
+   report('Waiting for approval in Microsoft.');
+   waitFor('ms',Math.max(5,res.delay));return;
+  }
+  if(res.helper||res.waiting){
+   if(res.helper){
+    const url=URL.createObjectURL(new Blob([res.helper],{type:'application/octet-stream'}));
+    const a=document.createElement('a');a.download='FirePanel_Google.py';a.href=url;a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),3000);
+    $('newGoogle').reset();
+   }
+   report('Finish sign-in on this computer before the session ends.');
+   waitFor('google',2);return;
+  }
+  clearTimeout(probe);waiting='';$('msCode').textContent='';
+  if(operation==='calendar-add')$('newCalendar').reset();
+  if(operation==='trello-save'||operation==='trello-remove')$('newBoard').reset();
+  clearSecrets();drawLinks(res);report(message);
+ }catch(e){
+  if(dead)return;
+  if(waiting){waiting='';clearTimeout(probe);$('msCode').textContent='';drawLinks(links)}
+  if(links)$('syncDone').checked=links.syncDone;
+  report(e.message,true);
+ }finally{editing=false;if(!dead)enableLinks()}
+}
+function openConnections(){
+ selectService(currentService);
+ if(!waiting&&!editing)saveLink('status');
+}
+function onSubmit(id,fn){$(id).onsubmit=e=>{e.preventDefault();fn()}}
+onSubmit('newCalendar',()=>saveLink('calendar-add',{name:$('feedName').value,address:$('feedAddress').value},'Calendar added. The tablet will refresh your schedule.'));
+onSubmit('newBoard',()=>saveLink('trello-save',{trello_board:$('boardRef').value,trello_key:$('boardKey').value,trello_token:$('boardToken').value},'Board verified and linked.'));
+$('boardKey').oninput=()=>{
+ const key=$('boardKey').value.trim(),a=$('authorizeTrello');
+ a.hidden=!/^[a-zA-Z0-9_-]{8,512}$/.test(key);
+ if(!a.hidden)a.href='https://trello.com/1/authorize?expiration=never&scope=read&response_type=token&name=Fire%20Dashboard&key='+encodeURIComponent(key);
+ else a.removeAttribute('href');
+};
+onSubmit('newMS',()=>saveLink('ms-start',{client:$('msID').value,tenant:$('msTenant').value}));
+$('useList').onclick=()=>saveLink('ms-select',{list:$('msLists').value},'List selected.');
+$('reloadLists').onclick=()=>saveLink('ms-lists',{},'Lists refreshed.');
+$('syncDone').onchange=()=>saveLink('ms-sync_done',{enabled:$('syncDone').checked},'Check-off preference saved.');
+onSubmit('newGoogle',()=>saveLink('google-start',{client:$('googleID').value,secret:$('googleSecret').value}));
+for(const [id,op] of [['removeGoogle','google-disconnect'],['removeMS','ms-disconnect'],['removeBoard','trello-remove']]){
+ $(id).onclick=()=>{if(confirm('Remove this connection and its saved credentials from your tablet?'))saveLink(op,{},'Disconnected from the dashboard.')};
+}
+$('cancelMS').onclick=()=>saveLink('ms-cancel',{},'Microsoft sign-in cancelled.');
+$('cancelGoogle').onclick=()=>saveLink('google-cancel',{},'Google sign-in cancelled.');
+onSubmit('sourceForm',async()=>{
+ const values={taskSource:$('sourceChoice').value,trelloToday:$('showTrello').checked?'show':'hide'};
+ try{await action('view',{values});report('Task sources sent to the tablet.')}
+ catch(e){report(e.message,true)}
+});
+
+
 function clock(){
  const remaining=Math.ceil((deadline-Date.now())/1000);
  if(remaining<=0){expire();return}
@@ -9556,24 +9920,25 @@ $('connect').onclick=async()=>{
  const code=$('code').value.trim();if(!/^\d{6}$/.test(code)){$('error').textContent='Enter all six digits.';return}
  $('connect').disabled=true;
  try{
-  const res=await send('/pair',{code});token=res.token;$('code').value='';
+  const res=await send('/pair',{code});token=res.token;renewal=res.renewal;$('code').value='';
   const state=await action('state');
   deadline=Date.now()+state.left*1000;draw(state);connected=true;
   $('pair').hidden=true;$('stop').hidden=false;$('work').hidden=false;
-  clock();let n=0,misses=0,pinging=false;
+  clock();if(dead)return;let n=0,misses=0,pinging=false;
   task=setInterval(async()=>{clock();if(dead||++n%3||pinging)return;pinging=true;
     try{const check=await action('ping');deadline=Date.now()+check.left*1000;if(misses)note('Reconnected.');misses=0}
-    catch(e){if(dead||++misses>=3)expire();else note('Wi-Fi interrupted. Reconnecting…',true)}finally{pinging=false}
+    catch(e){if(dead||++misses>=3)expire(true);else note('Wi-Fi interrupted. Reconnecting…',true)}finally{pinging=false}
   },1000)
- }catch(e){if(token){expire()}else if(!dead){$('error').textContent=e.message;$('connect').disabled=false;$('code').select()}}
+ }catch(e){if(token||e instanceof TypeError||e.name==='AbortError'){expire(true)}else if(!dead){$('retryPair').hidden=false;$('error').textContent=e.message;$('connect').disabled=false;$('code').select()}}
 };
-$('code').onkeydown=e=>{if(e.key==='Enter')$('connect').click()};
-$('stop').onclick=async()=>{try{await action('close')}finally{expire()}};
+
+$('stop').onclick=async()=>{try{await action('close');renewal=''}catch(e){}finally{expire()}};
 window.addEventListener('pagehide',()=>{if(token&&!dead)fetch('/action',{method:'POST',headers:{'Content-Type':'application/json',Authorization:token},body:'{"action":"close"}',keepalive:true}).catch(()=>{})});
 for(const b of document.querySelectorAll('[data-page]'))b.onclick=()=>{
  for(const tab of document.querySelectorAll('[data-page]')){
   $(tab.dataset.page).hidden=tab!==b;tab.classList.toggle('active',tab===b)
- }note('')
+ }note('');
+ if(b.dataset.page==='connections')openConnections();else clearSecrets();
 };
 $('export').onclick=async()=>{
  try{
@@ -9643,6 +10008,257 @@ $('drop').ondragleave=()=>$('drop').classList.remove('over');
 $('drop').ondrop=e=>{e.preventDefault();$('drop').classList.remove('over');upload(e.dataTransfer.files)};
 </script></body></html>
 '''
+# Shared validation and storage for the tablet and its paired computer.
+def validate_calendar(address):
+    try:
+        u=urlsplit(address)
+        if (len(address)<=3000 and u.scheme=='https' and u.netloc=='calendar.google.com'
+                and u.path.endswith('.ics') and not u.fragment and not any(c.isspace() for c in address)):
+            return
+    except ValueError:
+        pass
+    raise ValueError('Use a Google Calendar iCal address ending in .ics.')
+
+
+TRELLO_FIELDS=('trello_board','trello_key','trello_token')
+
+def trello_fields(values):
+    updates={k:values[k].strip() for k in TRELLO_FIELDS if isinstance(values.get(k),str) and values[k].strip()}
+    if 'trello_board' in updates:
+        ref=updates['trello_board']
+        match=re.fullmatch(r'https://trello\.com/b/([A-Za-z0-9]+)(?:[/?#].*)?',ref)
+        if match:ref=match[1]
+        if not re.fullmatch('[A-Za-z0-9]{1,128}',ref):
+            raise ValueError('Use a Trello board ID or a trello.com/b/ link.')
+        updates['trello_board']=ref
+    if any(k in updates and not re.fullmatch('[A-Za-z0-9_-]{8,512}',updates[k]) for k in TRELLO_FIELDS[1:]):
+        raise ValueError('Check the format of the Trello key and token.')
+    return updates
+
+
+def save_integrations(payload,disconnect=False):
+    # Caller holds the configuration lock. Persist before publishing changes.
+    changes=trello_fields(payload)
+    if payload.get('calendar'):
+        address=str(payload['calendar']).strip()
+        validate_calendar(address)
+        changes['calendar']=address
+    new=dict(config,**changes)
+    if disconnect:
+        for key in TRELLO_FIELDS:new.pop(key,None)
+    save_json(CONFIG,new)
+    config.clear()
+    config.update(new)
+    if 'calendar' in changes:
+        month_cache.clear()
+        save_json(MONTH_CACHE,month_cache)
+    for source,changed in [('trello', disconnect or any(k in changes for k in TRELLO_FIELDS)),
+                           ('calendar','calendar' in changes)]:
+        if changed:
+            last[source]=-1e12
+            results.pop(source,None)
+            cache.pop(source,None)
+    save_json(CACHE,cache)
+
+
+def connection_status():
+    # Deliberate allowlist. Never serialize an account, feed URL or credential.
+    with lock:
+        out=dict(ok=True,calendars=calendar_control({'action':'list'})['calendars'],
+                 trello=all(trello_snapshot()),board=config.get('trello_board',''),
+                 syncDone=bool(config.get('sync_done')))
+    with ms_lock:
+        info=ms_info()
+        out['microsoft']={k:info[k] for k in ('connected','selected','name','lists')}
+    with google_lock:
+        out['google']=bool(google_account.get('refresh'))
+    return out
+
+
+def verify_board(keys):
+    board=keys.get('trello_board')
+    if not all(keys.get(k) for k in TRELLO_FIELDS):
+        raise ValueError('Enter a board, API key and read-only token.')
+    if not re.fullmatch('[A-Za-z0-9]{1,128}',board):raise ValueError('Check your board ID.')
+    url='https://api.trello.com/1/boards/'+board+'?'+urlencode(
+        dict(fields='name',key=keys['trello_key'],token=keys['trello_token']))
+    try:
+        with build_opener(MSNoRedirect()).open(Request(url),timeout=8) as response:
+            result=json.loads(response.read(65536))
+        if not result.get('id'):raise ValueError()
+    except Exception:
+        raise ValueError('Could not open this board. Check the link, token, access and network.') from None
+
+
+def verify_feed(address):
+    validate_calendar(address)
+    try:
+        from icalendar import Calendar
+        with build_opener(MSNoRedirect()).open(Request(address),timeout=8) as response:
+            raw=response.read(12_000_001)
+        if len(raw)>12_000_000 or Calendar.from_ical(raw).name!='VCALENDAR':
+            raise ValueError()
+    except ImportError:
+        raise ValueError('Install the calendar dependencies or use the built-in dashboard.') from None
+    except Exception:
+        raise ValueError('Could not read this calendar. Copy its secret iCal address and check your connection.') from None
+
+
+DESK_CALLBACK='http://127.0.0.1:8765/google/callback'
+CALLBACK_HELPER=r'''"""Fire Dashboard. One-use Google Tasks sign-in for this pairing only. Python 3, standard library."""
+import base64
+import hmac
+import json
+import ssl
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit, parse_qs
+from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler
+
+pair=json.loads(base64.b64decode("PAIRING_DATA"))
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        return None
+
+def deliver(code):
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=pair['cert'])
+    opener=build_opener(ProxyHandler({}),NoRedirect(),HTTPSHandler(context=context))
+    req=Request(pair['origin']+'/google-return',
+                data=json.dumps(dict(state=pair['state'],code=code)).encode(),
+                headers={'Content-Type':'application/json','Authorization':pair['key'],'Origin':pair['origin']})
+    with opener.open(req,timeout=7) as r:
+        return json.loads(r.read(512)).get('ok')
+
+class Callback(BaseHTTPRequestHandler):
+    def log_message(self,*args):pass
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(5)
+    def do_GET(self):
+        url=urlsplit(self.path)
+        q=parse_qs(url.query)
+        if (self.headers.get('Host')!='127.0.0.1:8765' or url.path!='/google/callback'
+            or not hmac.compare_digest(q.get('state',[''])[0].encode(),pair['state'].encode())):
+            self.send_error(404)
+            return
+        self.server.done=True
+        try:
+            success=deliver(q.get('code',[''])[0]) and 'code' in q
+        except Exception:
+            success=False
+        msg='Return to Connections in your paired browser to check the result.' if success else 'Sign-in incomplete. Return to the computer page and start again.'
+        self.send_response(200)
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Type','text/plain; charset=utf-8')
+        self.send_header('Referrer-Policy','no-referrer')
+        self.end_headers()
+        self.wfile.write(msg.encode())
+
+if __name__=='__main__':
+    try:
+        with HTTPServer(('127.0.0.1',8765),Callback) as server:
+            server.timeout=1
+            server.done=False
+            until=time.monotonic()+min(300,pair['seconds'])
+            print('Leave this window open until you finish Google sign-in.')
+            webbrowser.open(pair['authorize'])
+            while not server.done and time.monotonic()<until:
+                server.handle_request()
+    except OSError:
+        print('Port 8765 is busy. Close any previous sign-in helper and try again.')
+
+'''
+
+def desk_google(s,p,op,active):
+    if op=='google-start':
+        flow=google_begin(dict(client=p.get('client',''),secret=p.get('secret',''),token=s.owner))
+        flow['return_key']='Callback '+secrets.token_urlsafe(32)
+        payload=dict(origin=s.url,cert=s.certificate,authorize=google_authorize(flow,DESK_CALLBACK),
+                     state=flow['state'],key=flow['return_key'],seconds=max(1,int(s.deadline-time.monotonic())))
+        with s.mutex:
+            if not active():raise ValueError('Session closed.')
+            s.google=flow
+        # Static code, data only. This credential can submit a single callback and nothing else.
+        encoded=base64.b64encode(json.dumps(payload).encode()).decode()
+        return dict(ok=True,helper=CALLBACK_HELPER.replace('PAIRING_DATA',encoded))
+    with s.mutex:
+        if not active():raise ValueError('Session closed.')
+        flow=s.google
+        if op=='google-poll':
+            if not flow:raise ValueError('Start Google sign-in again.')
+            if 'code' not in flow:return dict(ok=True,waiting=True)
+        s.google=None
+    if op=='google-poll':
+        if not flow['code']:raise ValueError('Google sign-in was cancelled.')
+        try:
+            google_exchange(flow,flow['code'],DESK_CALLBACK,active)
+        except Exception:
+            raise ValueError('Google did not complete sign-in. Check the web client, redirect URI and consent.') from None
+    elif op=='google-disconnect':
+        if not active():raise ValueError('Access closed.')
+        google_settings({'action':'disconnect'})
+    elif op!='google-cancel':raise ValueError('Unsupported operation.')
+
+
+def receive_google(s,key,payload):
+    with s.mutex:
+        flow=s.google
+        if (not s.active() or not s.bearer or not flow or 'code' in flow
+                or not hmac.compare_digest(key,flow['return_key'])
+                or not hmac.compare_digest(str(payload.get('state','')),flow['state'])):
+            return False
+        code=payload.get('code')
+        if not isinstance(code,str) or len(code)>4096:return False
+        flow['code']=code
+        flow.pop('return_key')
+        return True
+
+
+def desk_connections(s,p,active):
+    op=p.get('operation')
+    if op=='status':return connection_status()
+    try:
+        if op in ('trello-save','trello-remove'):
+            with lock:
+                before=trello_snapshot()
+                changes=trello_fields(p)
+                current={k:config.get(k,'') for k in TRELLO_FIELDS}
+            if op=='trello-save':
+                verify_board(dict(current,**changes))
+            with lock:
+                if not active() or before!=trello_snapshot():raise ValueError('Refresh before saving.')
+                save_integrations(changes,op=='trello-remove')
+        elif op in ('calendar-add','calendar-remove'):
+            address=str(p.get('address','')).strip()
+            if op=='calendar-add':
+                with lock:
+                    feeds=calendars()
+                    if any(x['url']==address for x in feeds):raise ValueError('Calendar already linked.')
+                    if len(feeds)>=10:raise ValueError('You can connect up to ten calendars.')
+                verify_feed(address)
+            with lock:
+                if not active():raise ValueError('Session closed.')
+                calendar_control(dict(action=op.split('-')[1],id=p.get('id'),address=address,name=p.get('name','')))
+        elif op in ('ms-start','ms-poll','ms-lists','ms-select','ms-disconnect','ms-cancel','ms-sync_done'):
+            args={k:p.get(k,'') for k in ('tenant','client','list','enabled')}
+            result,_=ms_request(dict(args,action=op[3:],token=s.owner),active,s.ms)
+            if not result.get('ok'):return dict(ok=False,error=result.get('error','Microsoft unavailable.'))
+            if 'delay' in result:
+                return dict(ok=True,delay=result['delay'],code=result.get('code',''))
+        elif op in ('google-start','google-poll','google-disconnect','google-cancel'):
+            result=desk_google(s,p,op,active)
+            if result:return result
+        else:return dict(ok=False,error='Unknown connection action.')
+    except ValueError as exc:
+        return dict(ok=False,error=str(exc)[:160])
+    if op not in ('google-cancel','ms-cancel','ms-lists'):
+        with s.mutex:s.links+=1
+    return connection_status()
+
+
 # Computer access uses a separate, short-lived HTTPS listener. The dashboard stays on loopback.
 import tempfile
 import ipaddress
@@ -9727,6 +10343,7 @@ DESK_OPTIONS={
  'clock':['auto','12','24'],'dateStyle':['long','short','off'],'navStyle':['full','icons'],
  'barStyle':['both','icons'],'layout':['wide','even'],'marks':['show','hide'],'battery':['show','hide'],
  'layer':['rain','wind','temp','chance'],'radius':['500','5000'],'temp':['C','F'],'wind':['km/h','m/s','mph'],
+ 'taskSource':['both','ms','google'],'trelloToday':['show','hide'],'weekStart':['sun','mon'],
  'startup':['Home','Calendar','Weather','Tracker'],'agenda':['relaxed','compact'],
  'theme':['Graphite',*BUNDLED_THEMES],'noticeClose':['auto','tap','button'],'noticeSeconds':['10','30','45','60','120']}
 def clean_view(data):
@@ -9776,12 +10393,27 @@ class DeskServer(ThreadingHTTPServer):
             self.timeout=.3
             while self.active():self.handle_request()
         finally:
-            self.halt.set()
+            self.end()
             self.server_close()
     def end(self):
         self.halt.set()
+        self.google=None
+        self.ms={}
+        self.renewal=None
         self.bearer=None
         self.code=None
+    def rekey(self):
+        # Caller holds mutex. Keep the original time limit and failed-attempt budget.
+        old=self.last_code
+        self.bearer=None
+        self.renewal=None
+        self.google=None
+        self.ms={}
+        self.album=''
+        while True:
+            value='%06d'%secrets.randbelow(1000000)
+            if value!=old:break
+        self.code=self.last_code=value
     def allowed(self,token):
         return self.active() and self.bearer and hmac.compare_digest(token,self.bearer)
     def status(self,ack):
@@ -9791,7 +10423,7 @@ class DeskServer(ThreadingHTTPServer):
             return dict(ok=True,url=self.url,code=self.code,paired=bool(self.bearer),fingerprint=self.fp,
                         usb=self.usb,reached=self.reached,opened=self.page_open,verified=self.verified,
                         left=max(0,math.ceil(self.deadline-time.monotonic())),rev=self.rev,changes=self.changes.copy(),
-                        tracker=self.tracker,album=getattr(self,'album',''))
+                        links=self.links,tracker=self.tracker,album=getattr(self,'album',''))
 
 class DeskHandler(BaseHTTPRequestHandler):
     server_version='FirePanel'
@@ -9823,6 +10455,19 @@ class DeskHandler(BaseHTTPRequestHandler):
         s=self.server
         if not self.ready() or self.headers.get('Origin')!=s.url or self.headers.get('Transfer-Encoding'):return self.deny()
         try:
+            if self.path=='/renew':
+                with s.mutex:
+                    if (not s.active() or not s.bearer or not s.renewal
+                            or not hmac.compare_digest(self.headers.get('Authorization',''),s.renewal)):
+                        return self.deny()
+                    s.rekey()
+                return self.respond(dict(ok=True))
+            if self.path=='/google-return':
+                size=int(self.headers.get('Content-Length','0'))
+                if not 0<size<=8192 or self.headers.get_content_type()!='application/json':return self.deny()
+                payload=json.loads(self.rfile.read(size))
+                if not isinstance(payload,dict) or not receive_google(s,self.headers.get('Authorization',''),payload):return self.deny()
+                return self.respond(dict(ok=True))
             if self.path not in ('/pair','/action','/photo'):return self.deny()
             token=self.headers.get('Authorization','')
             if self.path!='/pair' and not s.allowed(token):return self.deny()
@@ -9843,7 +10488,17 @@ class DeskHandler(BaseHTTPRequestHandler):
                         return self.deny('Check the code shown on the tablet.',401)
                     s.bearer='Bearer '+secrets.token_urlsafe(32)
                     s.code=None
-                    reply=dict(ok=True,token=s.bearer)
+                    s.renewal='Renew '+secrets.token_urlsafe(32)
+                    reply=dict(ok=True,token=s.bearer,renewal=s.renewal)
+            elif data.get('action')=='connections':
+                if length>16384 or not s.allowed(token):return self.deny()
+                # Provider round trips never block the heartbeat or the stop button.
+                if not s.link_lock.acquire(False):return self.deny('Another connection is being checked. Try again shortly.',409)
+                try:
+                    reply=desk_connections(s,data,lambda:bool(s.allowed(token)))
+                finally:
+                    s.link_lock.release()
+                if not s.allowed(token):return self.deny()
             else:
                 with s.mutex:
                     if not s.allowed(token):return self.deny()
@@ -9951,12 +10606,14 @@ def desk_action(payload):
                     except OSError:raise ValueError('Cannot open the Wi-Fi address. Reconnect Wi-Fi or choose USB.')
                 s.usb=usb;s.reached=False;s.page_open=False;s.verified=False
                 s.owner=token;s.ctx=ctx;s.fp=fp
+                s.links=0;s.google=None;s.ms={};s.link_lock=threading.Lock()
+                s.certificate=cert
                 s.deadline=min(sessions[token],time.monotonic()+min(300,max(1,int(payload.get('left',300)))))
                 s.heartbeat=time.monotonic()
                 s.url='https://'+ip+':'+str(s.server_port)
                 s.halt=threading.Event();s.mutex=threading.Lock()
                 s.upload=threading.Lock();s.slots=threading.BoundedSemaphore(5)
-                s.code='%06d'%secrets.randbelow(1000000);s.bearer=None;s.tries=0
+                s.last_code=None;s.tries=0;s.rekey()
                 s.view=clean_view(payload.get('view'));s.changes={};s.rev=0;s.tracker=0
                 desk=s
                 threading.Thread(target=s.serve,daemon=True).start()
@@ -9968,14 +10625,16 @@ def desk_action(payload):
                     return dict(ok=False,error='Local HTTPS test failed ('+type(e).__name__+'). Check your clock, retry or switch to USB.')
             if not desk or desk.owner!=token:return dict(ok=True,closed=True)
             if not desk.active():
-                final=dict(ok=True,closed=True,changes=dict(desk.changes),rev=desk.rev,tracker=desk.tracker)
+                final=dict(ok=True,closed=True,changes=dict(desk.changes),rev=desk.rev,tracker=desk.tracker,links=desk.links)
                 close_desk(token)
                 return final
             if command=='stop':
-                final=dict(ok=True,closed=True,changes=dict(desk.changes),rev=desk.rev,tracker=desk.tracker)
+                final=dict(ok=True,closed=True,changes=dict(desk.changes),rev=desk.rev,tracker=desk.tracker,links=desk.links)
                 close_desk(token)
                 return final
-            if command not in ('start','poll'):raise ValueError('Unknown action.')
+            if command=='renew':
+                with desk.mutex:desk.rekey()
+            elif command not in ('start','poll'):raise ValueError('Unknown action.')
             return desk.status(payload.get('ack'))
     except ValueError as err:return dict(ok=False,error=str(err)[:140])
     except (ssl.SSLError,ImportError):return dict(ok=False,error='Could not set up the temporary certificate. Check the tablet clock and reopen Fire Panel.')
@@ -10317,25 +10976,11 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     set_pin(config,new_pin); save_json(CONFIG,config); close_desk(); sessions.clear(); response={'ok':True}
             elif self.path == '/api/settings/update':
-                updates={k:str(payload.get(k,'')).strip() for k in ('calendar','trello_key','trello_token','trello_board') if payload.get(k)}
                 try:
-                    if 'calendar' in updates:
-                        p=urlsplit(updates['calendar'])
-                        if p.scheme!='https' or p.netloc!='calendar.google.com' or not p.path.endswith('.ics'): raise ValueError('Use a Google Calendar secret iCal URL')
-                    if 'trello_board' in updates:
-                        b=updates['trello_board']; m=re.fullmatch(r'https://trello\.com/b/([A-Za-z0-9]+)(?:/[^?#]*)?',b)
-                        if m: b=m.group(1)
-                        if not re.fullmatch(r'[A-Za-z0-9]+',b): raise ValueError('Use a valid Trello board ID or link')
-                        updates['trello_board']=b
-                    for k in ('trello_key','trello_token'):
-                        if k in updates and not re.fullmatch(r'[A-Za-z0-9_-]{8,512}',updates[k]): raise ValueError('Invalid Trello credential format')
-                    config.update(updates); save_json(CONFIG,config)
-                    if 'calendar' in updates:
-                        month_cache.clear(); save_json(MONTH_CACHE,month_cache)
-                        cache.pop('calendar',None); results.pop('calendar',None); save_json(CACHE,cache)
-                    for k in sources: last[k]=-1e12
+                    save_integrations(payload)
                     response={'ok':True}
-                except ValueError as e: status=400; response={'ok':False,'error':str(e)}
+                except ValueError as e: status=400;response={'ok':False,'error':str(e)}
+                except OSError: status=500;response={'ok':False,'error':'Unable to save connection.'}
             else: status=404
         try:
             self._send_json(response,status)
