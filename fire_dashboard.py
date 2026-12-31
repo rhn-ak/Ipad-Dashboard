@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Fire Dashboard v16.3. Run with python fire_dashboard.py.
+"""Local Fire Dashboard v18. Run with python fire_dashboard.py.
 The standalone server uses port 8080. Fire Panel manages its private copy on port 8787.
 Weather from Open-Meteo (https://open-meteo.com/, CC BY 4.0), with local
 unit conversions, city selection, rounded values and rain + showers totals.
@@ -44,7 +44,7 @@ HABITS = ROOT / 'habits.json'
 MONTH_CACHE = ROOT / 'calendar_months.json'
 
 # Local, opt-in update protocol. Keep these two constants in future releases.
-DASHBOARD_VERSION = '16.3'
+DASHBOARD_VERSION = 18
 DASHBOARD_UPDATE_PROTOCOL = 1
 DOWNLOADS = ROOT/'downloads' if IN_PANEL else Path('/sdcard/Download')
 if IN_PANEL:DOWNLOADS.mkdir(exist_ok=True)
@@ -671,7 +671,7 @@ def csv_action(payload):
 def fetch(url):
     if sleeping.is_set():
         raise OSError('Bedtime mode')
-    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/16.3'}), timeout=8) as r:
+    with urlopen(Request(url, headers={'User-Agent': 'FireDashboard/18'}), timeout=8) as r:
         b = r.read(12_000_001)
         if len(b) > 12_000_000:
             raise ValueError('Response too large')
@@ -2339,22 +2339,21 @@ DEVICE_FORM = r'''function deviceForm(root,d,save,which){
   row('shuffle','Shuffle photos');row('fill','Fill screen and crop edges');
  }
  if(which==='bedtime'||which==='desktop'){
-  el(root,'div','Bedtime','fp-stat');
+  if(which==='desktop')el(root,'div','Bedtime','fp-stat');
   row('morning','Wake prompt when power returns');
   row('prompt','Prompt duration',[30,45,60],' sec');
   el(root,'p','Bedtime suspends motion and keeps the screen black.','note');
  }
- if(which==='saver'||which==='desktop'||which==='photos'){
-  if(which!=='photos')el(root,'div','Screensaver','fp-stat');
-  if(which!=='desktop')row('delay','Start after inactivity',[15,30,60,120,180,300,600,1800],'time');
-  if(which!=='photos'){
-   row('clockFirst','Show clock first');
-   if(d.clockFirst)row('clockMinutes','Clock duration',[1,2,5,10,15,20,30,45,60],' min');
-   el(root,'p',d.clockFirst?'Continued inactivity starts the slideshow after the clock. Touch or motion returns to the dashboard.':'Enable the clock to add a stage before your slideshow.','note');
-   if(!d.photos||!d.count)el(root,'p','Enable Photo memories and add a photo for the slideshow.','note')
-  }
+ if(which==='saver'||which==='desktop'){
+  if(which==='desktop')el(root,'div','Screensaver','fp-stat');
+  row('delay','Start after inactivity',[15,30,60,120,180,300,600,1800],'time');
+  row('clockFirst','Show clock first');
+  if(d.clockFirst)row('clockMinutes','Clock duration',[1,2,5,10,15,20,30,45,60],' min');
+  el(root,'p',d.clockFirst?'Continued inactivity starts the slideshow after the clock. Touch or motion returns to the dashboard.':'Enable the clock to add a stage before your slideshow.','note');
+  if(!d.photos||!d.count)el(root,'p','Enable Photo memories and add a photo for the slideshow.','note')
  }
-}'''
+}
+'''
 DEVICE_CSS = r'''.fp-row{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);padding:9px 0;color:var(--text);min-height:55px;font-size:16px}
 .fp-row select,.fp-row input{font:inherit;max-width:55%;min-height:40px;border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:11px;padding:6px 10px;cursor:pointer}
 .fp-row input[type=checkbox]{appearance:none;-webkit-appearance:none;box-sizing:border-box;min-width:50px;width:50px;min-height:29px;height:29px;max-height:29px;display:block;border-radius:22px;padding:3px;margin:6px 0;transition:.18s}
@@ -3941,13 +3940,103 @@ h3.subhead.fp-heading{display:flex;align-items:center;gap:10px;margin:20px 0 5px
 .fp-heading i,.top-actions svg,.settings-shortcut svg{color:var(--icon)}
 .pin-icon{color:var(--pinIcon)}
 .notice-intro svg{color:var(--prayerIcon)}
+
+/* V18 • primary destinations and the nested calendar rail */
+.nav-rail .sidebar {padding:6px 5px 9px;gap:5px}
+.nav-rail .tabbtn {position:relative;min-height:46px;flex:1 0 46px;padding:3px 1px}
+.nav-rail .tabbtn[aria-expanded].active:after {content:'';position:absolute;right:6px;top:29%;width:5px;height:5px;border:solid currentColor;border-width:2px 2px 0 0;transform:rotate(45deg)}
+.nav-rail .tabbtn[aria-expanded=true].active:after {transform:rotate(225deg)}
+.view-dock {flex:0 0 85px;background:var(--rail);border-right:1px solid var(--line);padding:6px;overflow:auto}
+.view-key {background:var(--tile);color:var(--muted);font:inherit;display:flex;flex-direction:column;gap:5px;justify-content:center;align-items:center;
+ width:100%;border:1px solid var(--line);border-radius:14px;margin-bottom:6px;min-height:63px;font-size:13px;font-weight:650}
+.view-key i,.settings-link i,.faith-start i {display:flex;color:var(--navIcon)}
+.view-key[aria-pressed=true],.week-day.is-today .week-date {color:var(--text);background:var(--blue2);border-color:var(--outline)}
+.view-key[aria-pressed=true] i {color:var(--activeIcon)}
+.faith-start {min-height:80%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:10px}
+.faith-start svg {width:42px;height:42px}
+.range-head,.range-steps,.settings-heading {display:flex;align-items:center;gap:9px;flex-shrink:0}
+.range-head {justify-content:space-between;margin-bottom:14px}
+.range-title small {display:block;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-size:12px;font-weight:bold;margin-bottom:4px}
+.range-title h2,.timeline-full .range-title h2,.control-room .settings-heading h2 {margin:0}
+.range-steps .btn {min-height:44px;padding:5px 15px}
+.range-steps .step {font-size:26px;min-width:56px}
+.week-page {height:100%;min-height:280px;display:flex;flex-direction:column;overflow:hidden}
+.week-status {display:block;color:var(--muted);padding-bottom:8px}
+.week-scroll {min-height:0;flex:1;overflow:auto}
+.week-columns {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:7px;min-height:100%}
+.week-day {background:var(--panel2);border-radius:15px;min-width:0;padding:4px;border:1px solid var(--line)}
+.week-day.is-focus,.week-day.is-today {border-color:var(--outline)}
+.week-date {position:sticky;top:0;z-index:1;background:var(--tile);color:var(--text);border-radius:11px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:3px;width:100%;padding:10px 2px;border:1px solid var(--line);font-size:14px;font-weight:600}
+.week-date b {font-size:24px}
+.week-date small {font-size:12px;color:var(--warn)}
+.week-space {text-align:center;color:var(--muted);margin-top:18px}
+.week-day .week-item {display:block;width:100%;margin-top:7px;background:var(--event-bg);color:var(--text);border:0;border-left:3px solid var(--event-color);border-radius:8px;padding:9px 6px;text-align:left;font-size:14px;line-height:1.32;font-weight:600;overflow-wrap:anywhere}
+.week-item small,.week-item span {display:block}
+.week-item small {font-size:12px;margin-bottom:4px;color:var(--muted)}
+.week-item.muted-rite {opacity:.68}
+.settings-heading {margin:1px 0 13px;flex-wrap:wrap}
+.settings-heading .btn {min-height:40px}
+.settings-links {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:6px 0 12px}
+.settings-link {background:var(--tile);color:var(--text);border:1px solid var(--line);padding:15px 12px;display:flex;align-items:center;gap:12px;border-radius:16px;font:inherit;text-align:left;min-height:84px}
+.settings-link i {padding:9px;border-radius:12px;background:var(--panel)}
+.settings-link b {font-size:16px;line-height:1.2}
+.settings-link small {color:var(--muted);display:block;font-size:13px;line-height:1.35;margin-top:4px}
+.settings-link em {margin-left:auto;color:var(--muted);font-size:19px;font-style:normal}
+.settings-link:active,.week-item:active {border-color:var(--outline);background:var(--blue2)}
+.setting-menu .locked-pane i svg {width:15px;height:15px}
+.settings-heading + .fp-library {margin-top:0}
+@media(max-height:610px) {
+ .control-room .control-head {margin-bottom:8px}
+ .settings-links {gap:8px}
+ .settings-link {min-height:72px;padding:10px}
+ .nav-rail .tabbtn {font-size:13px}
+}
+@media(max-width:930px) {
+ .settings-link {padding:10px 8px;gap:7px}
+ .settings-link b {font-size:15px}
+ .settings-link small {font-size:12px}
+ .settings-link i {padding:4px}
+ .settings-link em {display:none}
+ .view-dock {flex-basis:73px;padding-inline:4px}
+ .view-key {font-size:12px}
+ .week-columns {gap:3px}
+ .week-day {padding:2px}
+ .week-day .week-item {font-size:13px;padding:8px 4px}
+ .range-title h2 {font-size:19px}
+ .range-steps {gap:4px}
+ .range-steps .btn {padding:4px 10px;min-width:44px}
+}
+@media(max-width:760px) {
+ .settings-links {grid-template-columns:1fr}
+ .range-head {flex-wrap:wrap}
+ .week-columns {display:flex;flex-direction:column;gap:6px}
+ .week-day {padding:6px 6px 6px 88px;position:relative;min-height:84px}
+ .week-date {position:absolute;left:4px;top:4px;bottom:4px;width:76px}
+ .week-day .week-item {margin:2px 0 4px;min-height:48px}
+ .week-space {text-align:left;margin:22px}
+ .settings-link {min-height:64px}
+}
+
+@media(max-width:1090px) {
+ .time-axis span:not(.major) {top:18px;font-size:10px}
+ .time-axis .major {top:0}
+}
+@media(max-width:930px) {
+ .time-axis span:nth-child(even) {display:none}
+}
+@media(max-height:520px) and (min-width:761px) {
+ .settings-links {gap:6px}
+ .settings-link {padding:8px;min-height:62px}
+ .settings-heading {margin-bottom:8px}
+ .settings-link small {line-height:1.2}
+}
 </style></head><body><div class="topbar"><div class="header-left"><button class="btn settings-shortcut" id="settingsBtn" aria-label="Settings" title="Settings">⚙</button><div class="timebox"><div class="clock" id="clock">--:--</div><div class="date" id="date"></div></div></div><div class="top-actions"><button class="btn small update-badge" id="updateBadge" hidden aria-label="Dashboard update available"></button><div class="battery" id="battery" aria-label="Battery"><span class="battery-shell"><span class="battery-fill" id="batteryFill"></span></span><span id="batteryText">—%</span></div><div class="sync-note" id="syncNote">Syncing…</div><div class="bar-pair"><button class="btn small" id="refreshBtn" aria-label="Refresh" title="Refresh"><span class="refresh-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></span><span id="refreshLabel" class="bar-word" aria-live="polite">Refresh</span></button><button class="btn" id="moon" title="Bedtime" aria-label="Bedtime"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20.6 14.3A9 9 0 0 1 9.7 3.4a9 9 0 1 0 10.9 10.9Z"/></svg><span class="bar-word">Sleep</span></button></div></div></div><div class="workspace"><div class="nav-rail"><aside class="sidebar" id="tabs"></aside></div><main class="content" id="content"></main></div><div id="bed" hidden><section role="dialog" aria-modal="true" aria-labelledby="bedTitle">
 <h2 id="bedTitle">Ready for sleep?</h2>
 <p>Double tap the black screen to wake. When charging resumes, a dim wake button can appear for 45 seconds.</p>
 <p>If the display is off, use the power button first. Fire Panel pauses camera and motion detection during Bedtime.</p>
 <div id="bedMessage" role="status"></div><div class="bedActions"><button class="btn" id="bedCancel">Cancel</button><button class="btn primary" id="bedStart">Sleep now</button></div>
 </section></div><script>(function () {
-var tabs = ['Home', 'Calendar', 'Timeline', 'Weather', 'Trello', 'Tracker', 'AI'];
+var tabs = ['Home', 'Calendar', 'Trello', 'Weather', 'Faith', 'Tracker', 'AI'];
 var viewMemory = /*PROFILE_DATA*/{},
 viewNonce = /*PROFILE_TOKEN*/'';
 var profileStore = function () {
@@ -4119,7 +4208,7 @@ var settingsUnlocked = false,
 lockScope = 'all',
 lastPublic = 'Display';
 function advanced(t) {
-return ['App', 'Advanced', 'Connections', 'PIN', 'Updates', 'Tracker'].indexOf(t) >= 0;
+return ['Display','Calendar','Weather','Faith'].indexOf(t) < 0;
 }
 function needPin() {
 return !settingsUnlocked && (!pinSet || lockScope !== 'advanced' || advanced(section));
@@ -4144,7 +4233,7 @@ draw();
 if (!r.ok) note.textContent = r.error || 'Unlock settings and try again.';
 });
 }, 'Require PIN for');
-note.textContent = 'Advanced only keeps App, computer access, Connections, PIN, Updates and Tracker settings locked. Anyone can change Display, Weather and Faith, including prayer reminders.';
+note.textContent = 'Advanced only protects Device and Advanced, including linked services, updates, PIN and tracker data. Display, Calendar, Weather and Faith remain open.';
 }
 draw();
 }
@@ -4242,6 +4331,9 @@ Faith: '<path d="M2 17h20M5 21h14M6 17a6 6 0 0 1 12 0M12 3v4m-8 1 2 2m14-2-2 2"/
 Rise: '<path d="M2 17h20M4 21h16M6 17a6 6 0 0 1 12 0M12 3v4m-8 1 2 2m14-2-2 2"/>',
 Sun: '<circle cx="12" cy="12" r="4.5"/><path d="M12 1v3M12 20v3M1 12h3M20 12h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/>',
 Night: '<path d="M21 14a9 9 0 1 1-11-11 9 9 0 0 0 11 11Z"/>',
+Week: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M9 9v11m6-11v11"/>',
+Battery: '<rect x="2" y="6" width="18" height="12" rx="3"/><path d="M23 10v4M6 10v4m4-4v4"/>',
+Device: '<rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/>',
 Timeline: '<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
 Tracker: '<path d="m5 12 5 5 9-11"/><circle cx="12" cy="12" r="10"/>',
 Trello: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 8v8m4-8v4m4-4v6"/>',
@@ -4268,6 +4360,13 @@ add(b, 'span', t);
 b.title = t;
 b.setAttribute('aria-label', t);
 b.onclick = function () {
+if (t === 'Calendar') {
+if (tab === t) {
+calendarMenu(!calendarMenuOpen);
+return;
+}
+calendarView = 'Month';
+}
 if (tab === 'Settings' && t !== 'Settings') {
 lockSettings(false);
 }
@@ -4285,6 +4384,7 @@ var active = nav.querySelector('.active');
 if (active && active.offsetTop + active.offsetHeight > nav.scrollTop + nav.clientHeight - 16) nav.scrollTop = active.offsetTop + active.offsetHeight - nav.clientHeight + 20;
 if (active && active.offsetTop < nav.scrollTop) nav.scrollTop = active.offsetTop;
 }
+calendarMenu(calendarMenuOpen);
 }
 var miniMonth = new Date();
 miniMonth = new Date(miniMonth.getFullYear(), miniMonth.getMonth(), 1);
@@ -4308,6 +4408,7 @@ return [palette['event' + slot], palette['eventBg' + slot]];
 }
 // Preferences stay in this browser. The PIN and all connections stay on the server.
 var defaults = {
+weekStart: 'sun',
 reminder: 'off',
 noticeClose: 'auto',
 noticeSeconds: '45',
@@ -4800,12 +4901,6 @@ x.send(JSON.stringify(request));
 }
 return old;
 }
-function faithTabs() {
-tabs = tabs.filter(function (t) {
-return t !== 'Faith';
-});
-if (faithRows[pref.faith]) tabs.splice(tabs.indexOf('Tracker'), 0, 'Faith');else if (pref.startup === 'Faith') pref.startup = 'Home';
-}
 function saveView() {
 var note = document.getElementById('prefNote');
 try {
@@ -4862,11 +4957,10 @@ function draw() {
 clear(extra);
 var k = pref.faith;
 if (!faithRows[k]) {
-add(extra, 'p', 'Choose a tradition to show the tab. Turning it off keeps your check-ins and stops requests.', 'note');
+add(extra, 'p', 'Choose a tradition to see daily times and observances. Turning it off keeps your check-ins and stops requests.', 'note');
 return;
 }
 locationPicker(extra);
-reminderSettings(extra, k);
 option(extra, 'Other faiths’ observances', 'otherFaith', [['hide', 'Hide'], ['show', 'Show in grey']]);
 if (k === 'islam') {
 option(extra, 'Asr school', 'asr', pairs(schools));
@@ -4909,12 +5003,12 @@ return field;
 });
 add(extra, 'p', 'Choose personal prayer times in the selected time zone. Each tradition saves its own times and readings. The daily reading rotates through a short selection from Bible API.', 'note');
 }
+reminderSettings(extra, k);
 add(extra, 'p', 'Today is in the middle, with three days on either side. Check-ins stay on this device. Calendar observances are a selection and may differ by community. Islamic calendar estimates can differ from moon sightings. Jewish festivals use Hebcal.com (CC BY 4.0).', 'note');
 }
 segments(opts, [['off', 'Off'], ['islam', 'Islam'], ['christianity', 'Christianity'], ['judaism', 'Judaism']], pref.faith, function (k) {
 pref.faith = k;
 faithOffset = 0;
-faithTabs();
 saveView();
 renderTabs();
 draw();
@@ -4962,7 +5056,18 @@ return svg + '<g fill="var(--faithHour)" font-size="14" text-anchor="middle"><te
 function renderFaith(force) {
 var key = pref.faith,
 names = faithRows[key];
-if (!names) return;
+if (!names) {
+var empty=card(content,null,'faith-start');
+add(empty,'i').innerHTML=symbol('Faith');
+add(empty,'h2','Faith');
+add(empty,'p','Choose a tradition to see daily times, readings and observances.','note');
+button(empty,'Set up Faith','btn primary',function(){
+fromTab=tab;
+tab='Settings';
+goSettings('Faith');
+});
+return;
+}
 var isC = key === 'christianity',
 isJ = key === 'judaism',
 past = faithOffset !== 0,
@@ -5202,7 +5307,6 @@ message.textContent = after ? 'Microsoft To Do will update when you tap a task. 
 }
 draw(data.todo && data.todo.sync_done);
 }
-faithTabs();
 // Reminders run only in the live page. The separate bedtime page has no scheduler.
 var notice = null,
 noticeTimer = 0,
@@ -6265,6 +6369,7 @@ tileLink(mini, 'Open calendar', function (node) {
 calendarMonth = new Date(miniMonth);
 var day = node.closest('.mini-day');
 selectedDay = day && day.dataset.key || '';
+calendarView = 'Month';
 tab = 'Calendar';
 content.scrollTop = 0;
 render();
@@ -6296,7 +6401,6 @@ x.send(JSON.stringify(payload));
 }
 function todoSetup(parent) {
 var box = add(parent, 'section', undefined, 'todo-setup');
-add(box, 'h3', 'Microsoft To Do');
 var body = add(box, 'div'),
 msg = add(box, 'div', '', 'note');
 msg.setAttribute('role', 'status');
@@ -6486,12 +6590,13 @@ if (e.target === modal) close();
 };
 entry.focus();
 }
-function connections141(parent) {
+function taskSources(parent) {
 add(parent, 'h3', 'Today’s tasks', 'subhead');
 option(parent, 'Task sources', 'taskSource', [['both', 'Both'], ['ms', 'Microsoft'], ['google', 'Google Tasks']]);
 option(parent, 'Trello cards', 'trelloToday', [['show', 'Show'], ['hide', 'Hide']]);
 add(parent, 'p', 'Only dated tasks appear here. Google Calendar events stay in Schedule and the calendar. Google Tasks check-offs are local.', 'note');
-add(parent, 'h3', 'Google Calendars', 'subhead');
+}
+function calendarFeeds(parent) {
 var list = add(parent, 'div'),
 inputs = add(parent, 'div', undefined, 'feed-inputs');
 var name = field(inputs, 'Calendar name', 'text', 'feedName', 'School or family');
@@ -6541,9 +6646,9 @@ sync(true);
 send({
 action: 'list'
 });
-var section = add(parent, 'details', undefined, 'task-connect');
-add(section, 'summary', 'Google Tasks · optional');
-var info = add(section, 'div');
+}
+function googleTasks(parent) {
+var info = add(parent,'div');
 function load() {
 saveJson('/api/google', {
 token: settingsToken,
@@ -6600,9 +6705,7 @@ button(status, 'Check connection', 'btn small', load);
 });
 });
 }
-section.ontoggle = function () {
-if (section.open) load();
-};
+load();
 }
 function renderTasks(panel) {
 var t = data.todo || {},
@@ -6669,8 +6772,8 @@ add(row, 'div', c.name, 'task-title');
 add(row, 'div', c.list, 'muted');
 });
 }
-function monthRequest(force) {
-var key = monthKey(calendarMonth),
+function monthRequest(force, requested) {
+var key = requested || monthKey(calendarMonth),
 old = monthViews[key],
 generation = monthGeneration;
 if (monthPending[key] || !force && old && Date.now() - old.at < 300000) return;
@@ -6687,7 +6790,7 @@ at: Date.now()
 };
 var keys = Object.keys(monthViews);
 if (keys.length > 12) delete monthViews[keys[0]];
-if (tab === 'Calendar' && monthKey(calendarMonth) === key) renderQuiet();
+if (tab === 'Calendar' && visibleMonths().indexOf(key) >= 0) renderQuiet();
 }
 ;
 x.onload = function () {
@@ -6759,6 +6862,39 @@ dateObserver = new ResizeObserver(measure);
 dateObserver.observe(cell);
 }
 }
+function calendarItems(d) {
+var items=(d.agenda || []).slice();
+((data.trello || {}).lists || []).forEach(function (l) {
+(l.cards || []).forEach(function (c) {
+if (c.due && !c.done && !isNaN(Date.parse(c.due))) {
+items.push({
+name: c.name,
+id: c.id,
+list: l.name,
+day: dateKey(new Date(c.due)),
+start: c.due,
+task: true
+});
+}
+});
+});
+items = items.concat((data.google || {}).tasks || []);
+((data.todo || {}).tasks || []).forEach(function (t) {
+items.push({
+name: t.title,
+id: t.id,
+done: t.done,
+day: t.date,
+start: t.date,
+all_day: true,
+microsoft: true
+});
+});
+items.sort(function (a, b) {
+return (b.all_day ? 1 : 0) - (a.all_day ? 1 : 0) || Date.parse(a.start) - Date.parse(b.start);
+});
+return items;
+}
 function renderCalendar() {
 var wrap = add(content, 'div', undefined, 'calendar-wrap calendar-full');
 var monthCard = card(wrap, null, 'month-card');
@@ -6811,37 +6947,8 @@ var view = monthViews[key],
 d = view ? view.data : {
 state: 'loading'
 },
-items = (d.agenda || []).slice(),
+items = calendarItems(d),
 weeks = weekCount(calendarMonth);
-((data.trello || {}).lists || []).forEach(function (l) {
-(l.cards || []).forEach(function (c) {
-if (c.due && !c.done && !isNaN(Date.parse(c.due))) {
-items.push({
-name: c.name,
-id: c.id,
-list: l.name,
-day: dateKey(new Date(c.due)),
-start: c.due,
-task: true
-});
-}
-});
-});
-items = items.concat((data.google || {}).tasks || []);
-((data.todo || {}).tasks || []).forEach(function (t) {
-items.push({
-name: t.title,
-id: t.id,
-done: t.done,
-day: t.date,
-start: t.date,
-all_day: true,
-microsoft: true
-});
-});
-items.sort(function (a, b) {
-return (b.all_day ? 1 : 0) - (a.all_day ? 1 : 0) || Date.parse(a.start) - Date.parse(b.start);
-});
 var mg = add(monthCard, 'div', undefined, 'month-grid');
 mg.style.setProperty('--weeks', weeks);
 ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].forEach(function (w) {
@@ -6938,7 +7045,7 @@ var time = e.all_day ? 'All day' : e.day < k ? '00:00' : localTime(start);
 var label = add(row, 'div', time, 'agenda-time');
 if (e.google) label.textContent = 'Google';else if (e.microsoft) label.textContent = 'To Do';else if (e.task) add(label, 'small', 'Trello');else if (!e.all_day && end) add(label, 'small', dateKey(end) > k ? '24:00' : localTime(end));
 add(row, 'div', e.name, 'agenda-name');
-row.classList.toggle('is-finished', isComplete(e.google ? 'google' : e.microsoft ? 'ms' : e.task ? 'trello' : 'schedule', e, k));
+row.classList.toggle('is-finished', isComplete(eventKind(e), e, k));
 });
 });
 if (!count && (available || d.state === 'unconfigured')) add(scroll, 'p', selectedDay ? 'No events on this day.' : key < today.slice(0, 7) ? 'Select a date to view past events.' : 'Nothing else scheduled this month.', 'empty');
@@ -7233,6 +7340,144 @@ reader.readAsText(f);
 add(box, 'p', 'UTF-8 CSV · Use the header date,status. Enter dates as YYYY-MM-DD and mark each day blue (avoided) or red (did it). Other dates stay untouched.', 'note');
 scan();
 }
+// Calendar is one destination. Only its view changes.
+var calendarView = 'Month', calendarMenuOpen = false;
+function calendarFocus() {
+if (selectedDay) return parseDay(selectedDay);
+var now = new Date();
+return monthKey(now) === monthKey(calendarMonth) ? now : new Date(calendarMonth);
+}
+function calendarGo(date, view) {
+if (date.getFullYear() < 1900 || date.getFullYear() > 2100) return;
+calendarMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+selectedDay = dateKey(date);
+calendarView = view;
+content.scrollTop = 0;
+render();
+}
+function calendarMenu(open) {
+var rail = nav.parentNode;
+var old = document.getElementById('calendarViews');
+if (old) old.remove();
+var trigger = nav.querySelector('[aria-label="Calendar"]');
+calendarMenuOpen = !!(open && tab === 'Calendar' && trigger);
+rail.parentNode.classList.toggle('with-views', calendarMenuOpen);
+if (!trigger) return;
+trigger.setAttribute('aria-expanded', String(calendarMenuOpen));
+trigger.setAttribute('aria-controls','calendarViews');
+trigger.title = tab === 'Calendar' ? 'Calendar · tap for views' : 'Calendar';
+if (!calendarMenuOpen) return;
+var group = el('nav', undefined, 'view-dock');
+group.id = 'calendarViews';
+group.setAttribute('aria-label','Calendar views');
+rail.parentNode.insertBefore(group,content);
+['Month','Week','Timeline'].forEach(function (v) {
+var b=button(group,undefined,'view-key',function () {
+if (calendarView === v) return;
+calendarView = v;
+content.scrollTop=0;
+render();
+var next=document.querySelector('.view-key[aria-pressed=true]');
+if (next) next.focus({preventScroll:true});
+});
+b.setAttribute('aria-pressed',String(calendarView===v));
+add(b,'i').innerHTML=symbol(v==='Month'?'Calendar':v);
+add(b,'span',v);
+});
+var top=trigger.getBoundingClientRect().top-rail.getBoundingClientRect().top;
+group.style.paddingTop=Math.max(6,Math.min(top,rail.clientHeight-217))+'px';
+}
+document.addEventListener('click',function(e){
+if (calendarMenuOpen && e.clientX >= window.innerWidth*.80 && content.contains(e.target)) {
+calendarMenu(false);
+}
+},true);
+document.addEventListener('keydown',function(e){
+if (calendarMenuOpen && e.key==='Escape') {
+calendarMenu(false);
+nav.querySelector('[aria-label="Calendar"]').focus();
+}
+});
+function weekDates() {
+var focus=calendarFocus(), first=pref.weekStart==='mon'?1:0;
+var start=shift(focus,-((focus.getDay()-first+7)%7));
+return [0,1,2,3,4,5,6].map(function(i){return shift(start,i)});
+}
+function visibleMonths() {
+var days=calendarView==='Week'?weekDates():[calendarView==="Month"?calendarMonth:calendarFocus()];
+return days.map(monthKey).filter(function(k,i,all){return all.indexOf(k)===i && +k.slice(0,4)>=1900 && +k.slice(0,4)<=2100});
+}
+function requestVisibleMonths(force) {
+visibleMonths().forEach(function(key){monthRequest(force,key)});
+}
+function viewHeader(parent,day,days) {
+var header=add(parent,'div',undefined,'range-head'),week=!!days;
+var title=add(header,'div',undefined,'range-title');
+add(title,'small',week?'Week':'Timeline');
+var text;
+if (week) {
+var a=days[0],b=days[6];
+text=(monthKey(a)===monthKey(b)?a.getDate():a.toLocaleDateString('en-GB',{day:'numeric',month:'short'}))+
+(a.getFullYear()===b.getFullYear()?'':' '+a.getFullYear())+' – '+
+b.toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'});
+} else text=day.toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'});
+add(title,'h2',text);
+var controls=add(header,'div',undefined,'range-steps');
+function step(n) {
+var dest=shift(day,n*(week?7:1));
+var b=button(controls,n<0?'‹':'›','btn step',function(){calendarGo(dest,calendarView)});
+b.setAttribute('aria-label',(n<0?'Previous ':'Next ')+(week?'week':'day'));
+b.disabled=dest.getFullYear()<1900||dest.getFullYear()>2100;
+}
+step(-1);
+button(controls,'Today','btn',function(){calendarGo(new Date(),calendarView)});
+step(1);
+}
+function calendarSource(key) {
+var found=monthViews[key];
+return found ? found.data : key===monthKey(new Date())&&data.calendar || {state:'loading'};
+}
+function eventKind(e) {
+return e.google?'google':e.microsoft?'ms':e.task?'trello':'schedule';
+}
+function renderWeek() {
+var dates=weekDates(),today=dateKey(new Date());
+var page=card(content,null,'week-page');
+viewHeader(page,calendarFocus(),dates);
+var store={},unavailable=false,loading=false;
+visibleMonths().forEach(function(k){
+var d=calendarSource(k);
+store[k]=calendarItems(d);
+if(d.state==='loading')loading=true;
+if(d.state==='error'||d.state==='stale'||(d.partial||[]).length)unavailable=true;
+});
+if (loading||unavailable) add(page,'small',loading?'Loading calendars…':'Some calendars could not refresh.','week-status');
+var scroller=add(page,'div',undefined,'week-scroll');
+var grid=add(scroller,'div',undefined,'week-columns');
+dates.forEach(function(date){
+var key=dateKey(date),active=key===today;
+var stack=add(grid,'section',undefined,'week-day'+(active?' is-today':'')+(key===selectedDay?' is-focus':''));
+stack.dataset.date=key;
+var head=button(stack,undefined,'week-date',function(){calendarGo(date,'Month')});
+head.setAttribute('aria-label','Open '+key+' in Month');
+head.disabled=date.getFullYear()<1900||date.getFullYear()>2100;
+if(active)head.setAttribute('aria-current','date');
+add(head,'span',active?'Today':date.toLocaleDateString('en-GB',{weekday:'short'}));
+add(head,'b',String(date.getDate()));
+if(habitState.hijri)add(head,'small',hijriText(date,false));
+var items=ceremonies(key).concat(dayEvents(store[monthKey(date)]||[],key));
+if(!items.length)add(stack,'div','—','week-space');
+items.forEach(function(e,i){
+var kind=eventKind(e),tone=eventColor(e,i);
+var row=e.ceremony?add(stack,'div',undefined,'week-item rite'+(e.muted?' muted-rite':'')):tapRow(stack,'week-item',kind,e,key);
+var time=e.ceremony?faithLabels[e.ceremony]:e.google?'Google':e.microsoft?'To Do':e.task?'Trello':e.all_day?'All day':e.day<key?'Continues':localTime(new Date(e.start));
+row.style.setProperty('--event-color',e.ceremony?'var(--warn)':tone[0]);
+row.style.setProperty('--event-bg',e.ceremony?'var(--panel2)':tone[1]);
+add(row,'small',time);add(row,'span',e.name);
+});
+});
+requestVisibleMonths(false);
+}
 function renderHome() {
 var grid = add(content, 'div', undefined, 'home-grid');
 var left = card(grid, null, 'home-progress');
@@ -7279,21 +7524,17 @@ function localTime(d) {
 return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
 }
 function renderTimeline() {
-var p = card(content, 'Today’s timeline', 'timeline-full');
-var subtitle = add(p, 'div', new Date().toLocaleDateString([], {
-weekday: 'long',
-day: 'numeric',
-month: 'long'
-}), 'timeline-summary');
-var cd = data.calendar || {
-state: 'loading'
-};
-if (!statusMessage(p, cd)) return;
-var entries = todayEntries(cd);
+var p = card(content,null,'timeline-full'), day=calendarFocus(),key=dateKey(day);
+viewHeader(p,day);
+var cd=calendarSource(monthKey(day));
+requestVisibleMonths(false);
+if (!statusMessage(p,cd)) return;
+var entries=dayEvents(cd.agenda || [],key);
 if (!entries.length) {
-add(p, 'p', 'No events today.', 'empty');
+add(p,'p','No events on this day.','empty');
 return;
 }
+var subtitle=add(p,'div','Tap a bar for event times.','timeline-summary');
 var wrap = add(p, 'div', undefined, 'timeline-chart');
 var inner = add(wrap, 'div', undefined, 'timeline-chart-inner');
 var axis = add(inner, 'div', undefined, 'time-axis');
@@ -7306,10 +7547,8 @@ t.style.left = i / 24 * 100 + '%';
 var line = add(grid, 'i', undefined, major ? 'major' : '');
 line.style.left = i / 24 * 100 + '%';
 }
-add(grid, 'div', undefined, 'current-line');
-var now = new Date(),
-ds = new Date(now.getFullYear(), now.getMonth(), now.getDate()),
-de = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+var now = new Date(), ds = new Date(day.getFullYear(), day.getMonth(), day.getDate()), de=shift(ds,1);
+if (key===dateKey(now)) add(grid,'div',undefined,'current-line');
 entries.forEach(function (e, j) {
 var a = new Date(e.start),
 b = new Date(e.end || e.start),
@@ -7317,16 +7556,17 @@ start = e.all_day ? 0 : Math.max(0, Math.min(100, (a - ds) / (de - ds) * 100)),
 end = e.all_day ? 100 : Math.max(start, Math.min(100, (b - ds) / (de - ds) * 100));
 var c = eventColor(e, j);
 var lane = add(lanes, 'div', undefined, 'event-lane');
-lane.classList.toggle('is-finished', isComplete('schedule', e, today));
+lane.classList.toggle('is-finished', isComplete('schedule', e, key));
 var label = add(lane, 'div', e.name, 'lane-caption');
-add(label, 'small', e.all_day ? 'All day' : localTime(a) + ' – ' + (b >= de ? '24:00' : localTime(b)));
+var duration = e.all_day ? 'All day' : (a<ds?'00:00':localTime(a)) + ' – ' + (b >= de ? '24:00' : localTime(b));
+add(label, 'small', duration);
 var plot = add(lane, 'div', undefined, 'lane-plot');
 var block = add(plot, 'button', undefined, 'timed-block' + (!e.all_day && b < now ? ' passed' : '') + (end === start ? ' instant' : ''));
 block.style.left = start + '%';
 block.style.width = end - start + '%';
 block.style.setProperty('--event-color', c[0]);
 block.style.setProperty('--event-bg', c[1]);
-block.title = e.name + ' · ' + (e.all_day ? 'All day' : localTime(a) + ' – ' + (b >= de ? '24:00' : localTime(b)));
+block.title = e.name + ' · ' + duration;
 block.onclick = function () {
 subtitle.textContent = block.title;
 };
@@ -7598,7 +7838,7 @@ msg.className = 'error';
 });
 }
 var panelBridge = window.FirePanel || null;
-if (panelBridge && panelBridge.appSettings && panelBridge.userGuide) document.body.classList.add('panel-integrated');
+if (!panelBridge || (panelBridge.appSettings && panelBridge.userGuide)) document.body.classList.add('panel-integrated');
 function showFire(pane) {
 var wrap = add(pane, 'section', undefined, 'fire-settings');
 var heading = add(wrap, 'div', undefined, 'fire-title');
@@ -7723,7 +7963,7 @@ window.openPanelSection = function () {
 if (!bed.hidden || document.getElementById('addTodo')) return false;
 hideReminder(false);
 if (tab !== 'Settings') fromTab = tab;
-section = 'App';
+section = 'Advanced';
 tab = 'Settings';
 content.scrollTop = 0;
 render();
@@ -7768,7 +8008,7 @@ add(gauge, 'strong', info.level < 0 ? '—' : level + '%');
 var text = add(row, 'div');
 add(text, 'b', info.estimate === 'Learning' ? 'Estimating time left' : info.estimate);
 add(text, 'p', info.temperature > 0 ? 'Battery temperature · ' + (info.temperature / 10).toFixed(1) + ' °C' : 'Temperature unavailable', 'note');
-add(card, 'p', info.estimate === 'Learning' ? 'Allow at least 10 minutes and a 2% drop on battery.' : 'Manage reminders in Settings → App → Battery.', 'note');
+add(card, 'p', info.estimate === 'Learning' ? 'Allow at least 10 minutes and a 2% drop on battery.' : 'Manage reminders in Settings → Device → Battery.', 'note');
 }
 if (panelBridge && panelBridge.powerInfo) {
 var indicator = document.getElementById('battery');
@@ -7822,7 +8062,7 @@ add(support, 'p', 'AnyDesk manages its own session. The dashboard timer and Stop
 var status = add(box, 'div', '', 'fp-live');
 status.setAttribute('role', 'status');
 function present() {
-return token === settingsToken && settingsUnlocked && document.body.contains(box) && section === 'Advanced' && tab === 'Settings' && !document.hidden;
+return token === settingsToken && settingsUnlocked && document.body.contains(box) && section === 'Computer' && tab === 'Settings' && !document.hidden;
 }
 function rest(text) {
 clearInterval(interval);
@@ -7832,7 +8072,7 @@ busy = false;
 gen++;
 add(card, 'h3', 'Connect a computer');
 add(card, 'p', 'Use the browser to send photos, exchange tracker CSVs or change settings.', 'note');
-add(card, 'p', 'Access ends when you leave Advanced, lock Settings or enter Bedtime. The maximum time is five minutes.', 'note');
+add(card, 'p', 'Access ends when you leave this page, lock Settings or enter Bedtime. The maximum time is five minutes.', 'note');
 var methodRow = add(card, 'div', undefined, 'option');
 add(methodRow, 'strong', 'Browser connection');
 var hint = add(card, 'p', '', 'note');
@@ -8014,35 +8254,22 @@ if (document.hidden && closeComputer) closeComputer();
 window.addEventListener('pagehide', function () {
 if (closeComputer) closeComputer();
 });
-function inlineDevice(wrap) {
+function inlineDevice(wrap, sectionName) {
 if (location.port !== '8787' || !panelBridge || !panelBridge.photoSource) {
-powerButtons(wrap);
+var photos = sectionName === 'photos';
+if (panelBridge && panelBridge.powerPhotos && (photos || sectionName==='battery')) {
+button(wrap,photos?'Open photo memories':'Open battery settings','btn primary',function(){
+if(settingsUnlocked && document.body.contains(wrap)) panelBridge.powerPhotos(photos);
+});
+} else add(wrap,'p','Use the built-in dashboard in Fire Panel to manage this device.','note');
 return;
 }
 var box = add(wrap, 'div', undefined, 'fp-library'),
-sectionName = 'photos',
 last = null,
 session = settingsToken;
-var toolbar = add(box, 'div', undefined, 'fp-methods');
 var actions = add(box, 'div'),
 body = add(box, 'div'),
 msg = add(box, 'div', '', 'fp-live');
-var bat = button(toolbar, 'Battery', 'btn', function () {
-sectionName = 'battery';
-paint();
-});
-var pho = button(toolbar, 'Photos', 'btn', function () {
-sectionName = 'photos';
-paint();
-});
-var bed = button(toolbar, 'Bedtime', 'btn', function () {
-sectionName = 'bedtime';
-paint();
-});
-var saver = button(toolbar, 'Screensaver', 'btn', function () {
-sectionName = 'saver';
-paint();
-});
 msg.setAttribute('role', 'status');
 function alive() {
 return document.body.contains(box) && settingsUnlocked && session === settingsToken;
@@ -8055,7 +8282,7 @@ change: change || null
 }, function (r) {
 if (!alive()) return;
 if (!r.ok || !r.device) {
-msg.textContent = r.error || 'Use Fire Panel V6 to edit these options.';
+msg.textContent = r.error || 'Use Fire Panel V7 to edit these options.';
 msg.className = 'fp-live fail';
 if (done) done(false);
 return;
@@ -8068,10 +8295,6 @@ paint();
 });
 }
 function paint() {
-bat.className = 'btn' + (sectionName === 'battery' ? ' primary' : '');
-pho.className = 'btn' + (sectionName === 'photos' ? ' primary' : '');
-bed.className = 'btn' + (sectionName === 'bedtime' ? ' primary' : '');
-saver.className = 'btn' + (sectionName === 'saver' ? ' primary' : '');
 clear(actions);
 if (!last) return;
 deviceForm(body, last, function (k, v, done) {
@@ -8081,56 +8304,39 @@ value: v
 }, done);
 }, sectionName);
 if (sectionName === 'photos') {
-add(actions, 'h3', 'Add photos', 'subhead');
-var list = add(actions, 'div', undefined, 'fp-methods');
-[['gallery', 'Choose photos'], ['files', 'Choose files'], ['share', 'Immich Share'], ['scan', 'Scan QR'], ['qrfile', 'QR image'], ['link', 'Link / ZIP / API'], ['google', 'Google Photos'], ['immich', 'Immich'], ['nas', 'NAS folder'], ['zip', 'ZIP album']].forEach(function (item) {
-button(list, item[1], 'btn', function () {
-if (alive() && section === 'App') panelBridge.photoSource(item[0]);
+var main = add(actions,'div',undefined,'fp-methods');
+button(main,'Manage album','btn primary',function(){
+if (alive()) panelBridge.powerPhotos(true);
+});
+button(main,'Screensaver timing','btn',function(){if(alive())goSettings('Screensaver')});
+function sources(title,icon,items) {
+sub(actions,title,icon);
+var list=add(actions,'div',undefined,'fp-methods');
+items.forEach(function(item){
+button(list,item[1],'btn',function(){
+if (!alive()) return;
+if (item[0]==='computer') goSettings('Computer');
+else panelBridge.photoSource(item[0]);
 });
 });
-button(list, 'Manage album', 'btn', function () {
-if (alive() && section === 'App') panelBridge.powerPhotos(true);
-});
-button(list, 'Computer', 'btn', function () {
-if (alive()) document.querySelector('.setting-menu button[data-tab="Advanced"]').click();
-});
-add(actions, 'p', 'Scan a photo, album, ZIP, Google Photos, NAS or API link. You can also use Share → Fire Panel photos.', 'note');
+}
+sources('On this tablet','Photos',[['gallery','Choose photos'],['files','Choose files'],['zip','ZIP album']]);
+sources('QR codes & links','Connections',[['scan','Scan QR'],['qrfile','QR image'],['link','Link / ZIP / API']]);
+sources('Albums & transfers','Advanced',[['share','Immich Share'],['immich','Immich'],['google','Google Photos'],['nas','NAS folder'],['computer','Computer']]);
+sub(body,'Playback','Timeline');
+body.insertBefore(body.lastChild,body.firstChild);
+} else if (sectionName === 'saver') {
+button(body,'Photo memories','btn',function(){if(alive())goSettings('Photos')});
 } else if (sectionName === 'battery') {
 add(actions, 'p', 'Low alerts appear on battery, high alerts on power. Temperature depends on Fire OS. The estimate uses recent discharge.', 'note');
 }
 }
 window.refreshPowerCards = function () {
-if (alive() && section === 'App') refresh();
+if (alive() && settingsRoot(section) === 'Device') refresh();
 };
 refresh();
 }
-function powerButtons(wrap) {
-if (!panelBridge || !panelBridge.powerPhotos) return;
-var links = add(wrap, 'div', undefined, 'power-links');
-function make(title, icon, isPhoto) {
-var b = button(links, undefined, 'btn power-link', function () {
-if (settingsUnlocked && tab === 'Settings' && section === 'App') panelBridge.powerPhotos(isPhoto);
-});
-b.setAttribute('aria-label', title);
-var item = add(b, 'span', undefined, 'power-icon');
-item.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">' + icon + '</svg>';
-var label = add(b, 'span');
-add(label, 'b', title);
-var hint = add(label, 'small');
-add(b, 'span', '›', 'power-next');
-return hint;
-}
-var battery = make('Battery', '<rect x="2" y="6" width="17" height="12" rx="3"/><path d="M22 10v4M6 10v4m4-4v4m4-4v4"/>', false);
-var photos = make('Photos', '<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="m4 18 5-4 3 2 4-5 5 5"/>', true);
-window.refreshPowerCards = function () {
-if (!document.body.contains(wrap) || !settingsUnlocked) return;
-var i = nativePower() || {};
-battery.textContent = (i.temperature > 0 ? (i.temperature / 10).toFixed(1) + ' °C · ' : '') + 'Reminders';
-photos.textContent = i.count ? i.count + ' photos · ' + (i.photos ? 'On' : 'Off') : 'Set up memories';
-};
-window.refreshPowerCards();
-}
-function appSettings(box) {
+function fileSettings(box) {
 var inPanel = !!panelBridge,
 ready = !!(inPanel && panelBridge.appSettings && panelBridge.userGuide);
 var wrap = add(box, 'div', undefined, 'panel-controls');
@@ -8143,25 +8349,17 @@ try {
 version = inPanel && panelBridge.panelVersion ? ' ' + panelBridge.panelVersion() : '';
 } catch (e) {}
 add(identity, 'strong', 'Fire Panel' + version);
-add(identity, 'span', ready ? 'Connected to this tablet' : inPanel ? 'Update to Fire Panel 6' : 'Browser preview');
+add(identity, 'span', ready ? 'Connected to this tablet' : inPanel ? 'Update to Fire Panel 7' : 'Browser preview');
 var tip = add(wrap, 'p', '', 'note');
 function command(name) {
-if (!settingsUnlocked || tab !== 'Settings' || section !== 'App') return;
+if (!settingsUnlocked || tab !== 'Settings' || section !== 'Files') return;
 try {
 panelBridge[name]();
 } catch (e) {
 tip.textContent = 'Could not open Fire Panel. Reopen the app and try again.';
 }
 }
-if (ready) {
-var launch = button(hero, 'Open app settings', 'btn primary', function () {
-command('appSettings');
-});
-launch.setAttribute('aria-label', 'Open app settings');
-tip.textContent = 'Change the URL, camera, display and boot options. Fire Panel may ask for its code.';
-} else {
-tip.textContent = inPanel ? 'Use the floating gear in this version. Install Fire Panel 6 from Updates to open settings here.' : 'Open this dashboard in Fire Panel 6 on your tablet for native settings and the offline guide.';
-}
+if (!ready) tip.textContent = 'Use Fire Panel on the tablet to open dashboard files.';
 if (ready && panelBridge.dashboardFiles) {
 var actions = add(wrap, 'div', undefined, 'panel-local');
 button(actions, 'Dashboard files', 'btn', function () {
@@ -8169,7 +8367,7 @@ command('dashboardFiles');
 });
 if (location.port === '8080' && panelBridge.moveDashboard) {
 button(actions, 'Copy to Fire Panel', 'btn', function () {
-if (!settingsUnlocked || tab !== 'Settings' || section !== 'App') return;
+if (!settingsUnlocked || tab !== 'Settings' || section !== 'Files') return;
 var values = {};
 ['fire_theme', 'fire_display_v7', 'fire_cities_v1', 'fire_prayers_v1', 'fire_done_v1', 'fire_notice_v1'].forEach(function (k) {
 var v = profileStore.getItem(k);
@@ -8180,27 +8378,6 @@ panelBridge.moveDashboard(settingsToken, JSON.stringify(values));
 }
 add(wrap, 'p', location.port === '8080' ? 'External server · Copy settings and history to start inside Fire Panel.' : 'Built-in server · Import a theme or your own dashboard in Dashboard files.', 'note');
 }
-inlineDevice(wrap);
-var list = add(wrap, 'div', undefined, 'panel-rows');
-if (inPanel && panelBridge.motionSettings && panelBridge.motionEnabled) motionSettings(list);
-if (ready && panelBridge.wakePrompt) {
-var row = add(list, 'div', undefined, 'option');
-var wake = add(row, 'div');
-add(wake, 'strong', 'Power return prompt');
-var value = add(row, 'span', '', 'panel-flag');
-window.refreshPanelInfo = function () {
-if (!document.body.contains(box) || !settingsUnlocked) return;
-if (window.refreshPowerCards) window.refreshPowerCards();
-try {
-var v = panelBridge.wakePrompt();
-value.textContent = v === 'off' ? 'Off' : v + ' seconds';
-} catch (e) {
-value.textContent = 'Unavailable';
-}
-};
-window.refreshPanelInfo();
-add(wake, 'p', 'Change the duration in App settings → Bedtime.', 'note');
-}
 var guide = add(wrap, 'div', undefined, 'panel-guide');
 var copy = add(guide, 'div');
 add(copy, 'strong', 'Use your own dashboard');
@@ -8210,7 +8387,7 @@ command('userGuide');
 });else {
 var fallback = add(wrap, 'details', undefined, 'panel-inline');
 add(fallback, 'summary', 'Integration instructions');
-add(fallback, 'p', 'Set Dashboard URL in Fire Panel to your site. Place these links in its settings menu, then test them in Fire Panel 6.', 'note');
+add(fallback, 'p', 'Set Dashboard URL in Fire Panel to your site. Place these links in its settings menu, then test them in Fire Panel 7.', 'note');
 add(fallback, 'pre', '<a href="firepanel://settings">App settings</a>\n<a href="firepanel://guide">User guide</a>');
 add(fallback, 'p', 'To hide the floating gear, add this tag to the page head.', 'note');
 add(fallback, 'pre', '<meta name="firepanel-settings" content="integrated">');
@@ -8243,7 +8420,7 @@ request(dirty ? 'savecheck' : 'check');
 var releases = add(wrap, 'div', undefined, 'release-pair');
 var dash = add(releases, 'div', undefined, 'release-line'),
 dashText = add(dash, 'div');
-add(dashText, 'strong', 'Dashboard · v16.3');
+add(dashText, 'strong', 'Dashboard · v18');
 var status = add(dashText, 'div', '', 'gh-status');
 status.setAttribute('role', 'status');
 var install = button(dash, 'Review', 'btn', function () {
@@ -8292,7 +8469,7 @@ var note = panelIssue || 'Check GitHub to find an app update.';
 if (panel) {
 var size = (panel.size / 1048576).toFixed(1) + ' MB';
 note = ready ? 'v' + panel.version + ' · ' + panel.label + ' · ' + size : 'Up to date · build ' + build;
-if (!build && panel.build < 14) note = 'Earlier build on GitHub. Upload FirePanel_V6.3.apk to enable app updates.';
+if (!build && panel.build < 14) note = 'Earlier build on GitHub. Upload FirePanel_V7.apk to enable app updates.';
 if (ready && !nativeInstall) note += panel.bootstrap ? ' · Open the saved APK once to enable in-app updates.' : ' · Open the signed Fire Panel APK from Downloads to update this viewer.';
 if (panelIssue) note += ' · ' + panelIssue;
 }
@@ -8341,7 +8518,7 @@ var forget = add(forgetLine, 'input');
 forget.type = 'checkbox';
 add(forgetLine, 'span', 'Remove saved token');
 var resolved = add(access, 'p', '', 'note');
-add(access, 'p', 'Attach FirePanel.apk or FirePanel_V6.3.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch. Cleanup keeps the two newest verified downloads per product in Downloads and FileTransfer.', 'note');
+add(access, 'p', 'Attach FirePanel.apk or FirePanel_V7.apk to a published release. For commit checks, put the APK in the repository root. Use one APK per release or branch. Cleanup keeps the two newest verified downloads per product in Downloads and FileTransfer.', 'note');
 add(access, 'p', 'For private repositories, use a fine-grained token limited to this repository with Contents set to Read-only. It stays in private Termux storage.', 'note');
 var row = add(wrap, 'div', undefined, 'gh-end');
 var hint = add(row, 'div', undefined, 'note');
@@ -8653,137 +8830,171 @@ if (!e.repeat) key(e.key === 'Delete' ? 'Clear' : e.key);
 document.addEventListener('keydown', function (e) {
 if (handlePin) handlePin(e);
 });
-function renderSettings() {
-if (closeComputer) {
-closeComputer();
-closeComputer = null;
-}
-if (needPin()) {
-showGate();
-return;
-}
-var wrap = add(content, 'div', undefined, 'control-room');
-var head = add(wrap, 'div', undefined, 'control-head');
-add(head, 'h2', 'Settings');
-if (settingsUnlocked) button(head, 'Lock settings', 'btn small', function () {
-lockSettings(true);
-});else button(head, 'Unlock advanced', 'btn small', function () {
-section = 'Connections';
-render();
-});
-var grid = add(wrap, 'div', undefined, 'controls-grid');
-var menu = add(grid, 'div', undefined, 'setting-menu'),
-box = card(grid, null, 'setting-pane');
-var panels = ['Display', 'Weather', 'App', 'Advanced', 'Connections', 'PIN', 'Updates', 'Tracker', 'Faith'];
-panels.forEach(function (t, i) {
-var b = button(menu, undefined, section === t ? 'current' : '', function () {
-if (section === t) return;
-if (section === 'Advanced' && closeComputer) {
-closeComputer();
-section = t;
-content.scrollTop = 0;
-render();
-return;
-}
-if (t === 'App' && window.refreshPowerCards) setTimeout(window.refreshPowerCards, 0);
-section = t;
-content.scrollTop = 0;
-box.scrollTop = 0;
-if (needPin()) {
-render();
-return;
-}
-if (!advanced(t)) lastPublic = t;
-Array.prototype.forEach.call(menu.children, function (el) {
-el.classList.toggle('current', el === b);
-});
-Array.prototype.forEach.call(box.children, function (el, j) {
-el.hidden = j !== i;
-});
-});
-b.setAttribute('data-tab', t);
-add(b, 'span').innerHTML = symbol(t);
-add(b, 'b', t);
-if (!settingsUnlocked && advanced(t)) {
-b.classList.add('locked-pane');
-b.setAttribute('aria-label', t + ' · PIN required');
-add(b, 'i').innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" fill="none" stroke-width="2"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>';
-}
-});
-function pane(title, subtitle) {
-var node = add(box, 'div', undefined, 'subpane');
-node.hidden = title !== section;
-add(node, 'h2', title);
-if (subtitle) add(node, 'p', subtitle, 'note');
-return node;
-}
-var disp = pane('Display', 'Choose how this dashboard opens and looks.');
-var toggle = [['show', 'Show'], ['hide', 'Hide']];
-function sub(p, t) {
-var icons = {
-'Startup & navigation': 'Display',
-'Status bar': 'Timeline',
-'Home & calendar': 'Calendar',
-'When Weather opens': 'Weather',
-'Units': 'Thermometer',
-'Change PIN': 'PIN'
+// Each route has one parent. Only the active page mounts or reads account state.
+var settingsGroups = {
+Device: [
+['Screensaver','Timeline','Screensaver','Idle clock and slideshow timing'],
+['Photos','Photos','Photos','Albums, QR codes and playback'],
+['Bedtime','Night','Bedtime','Sleep and power return'],
+['Battery','Battery','Battery','Charge and temperature alerts']
+],
+Advanced: [
+['Native','App','Open app settings','Fire Panel, camera and startup'],
+['PIN','PIN','PIN & lock','Access, timeout and security'],
+['Computer','Advanced','Connect a computer','Temporary Wi-Fi or USB access'],
+['Connections','Connections','Connections','Calendars, tasks and Trello'],
+['Updates','Updates','Updates','Dashboard, app and Fire OS'],
+['Tracker','Tracker','Tracker data','Preview and import CSV files'],
+['Files','Display','Dashboard files & guide','Local files and custom dashboards']
+],
+Connections: [
+['Sources','Tracker','Task sources','Choose what appears on Home'],
+['Feeds','Calendar','Google Calendars','Add and remove calendar feeds'],
+['Google','Connections','Google Tasks','Link a task account'],
+['Microsoft','App','Microsoft To Do','Lists and synced check-offs'],
+['Board','Trello','Trello','Board and read-only credentials']
+]
 };
-var h = add(p, 'h3', undefined, 'subhead fp-heading');
-add(h, 'i').innerHTML = symbol(icons[t] || 'Settings');
-add(h, 'span', t);
+var settingsPages={};
+Object.keys(settingsGroups).forEach(function(parent){
+settingsGroups[parent].forEach(function(item){
+settingsPages[item[0]]={parent:parent,icon:item[1],name:item[2],description:item[3]};
+});
+});
+function settingsRoot(dest) {
+while (settingsPages[dest]) dest=settingsPages[dest].parent;
+return dest;
 }
+function goSettings(dest) {
+section=dest;
+if(!advanced(dest)) lastPublic=dest;
+content.scrollTop=0;
+render();
+}
+function settingsLinks(parent,rows) {
+var links=add(parent,'div',undefined,'settings-links');
+rows.forEach(function(item){
+var dest=item[0],page=settingsPages[dest];
+var link=button(links,undefined,'settings-link',function(){
+if (!document.body.contains(links)) return;
+if (dest==='Native') {
+if (!settingsUnlocked || tab!=='Settings' || section!=='Advanced') return;
+try {
+if (panelBridge && panelBridge.appSettings) { panelBridge.appSettings(); return; }
+} catch (e) {}
+info.textContent='Open this dashboard inside Fire Panel on the tablet.';
+return;
+}
+goSettings(dest);
+});
+link.dataset.page=dest;
+link.setAttribute('aria-label',page.name);
+add(link,'i').innerHTML=symbol(page.icon);
+var words=add(link,'span');
+add(words,'b',page.name);
+var info=add(words,'small',dest==='Native' && !(panelBridge && panelBridge.appSettings)?'Available inside Fire Panel':page.description);
+add(link,'em',!settingsUnlocked && advanced(dest)?'PIN':'›');
+});
+}
+function renderSettings() {
+if (closeComputer) {closeComputer();closeComputer=null;}
+window.refreshPowerCards=window.displayMotion=null;
+if (needPin()) {showGate();return;}
+var wrap=add(content,'div',undefined,'control-room');
+var head=add(wrap,'div',undefined,'control-head');
+add(head,'h2','Settings');
+if(settingsUnlocked) button(head,'Lock settings','btn small',function(){lockSettings(true)});
+else button(head,'Unlock advanced','btn small',function(){goSettings('Advanced')});
+var grid=add(wrap,'div',undefined,'controls-grid');
+var menu=add(grid,'nav',undefined,'setting-menu'),box=card(grid,null,'setting-pane');
+menu.setAttribute('aria-label','Settings sections');
+var root=settingsRoot(section);
+['Display','Calendar','Weather','Faith','Device','Advanced'].forEach(function(t){
+var b=button(menu,undefined,root===t?'current':'',function(){if(section!==t) goSettings(t)});
+b.dataset.tab=t;
+if(root===t)b.setAttribute('aria-current','page');
+add(b,'span').innerHTML=symbol(t);
+add(b,'b',t);
+if(!settingsUnlocked && advanced(t)){
+b.classList.add('locked-pane');
+b.setAttribute('aria-label',t+' · PIN required');
+add(b,'i').innerHTML=symbol('PIN');
+}
+});
+var pane=add(box,'div',undefined,'subpane'),page=settingsPages[section];
+var heading=add(pane,'div',undefined,'settings-heading');
+if(page) button(heading,'‹ '+page.parent,'btn small',function(){goSettings(page.parent)});
+add(heading,'h2',page?page.name:section);
+var note=add(wrap,'div','','note');
+note.id='prefNote';
+note.setAttribute('role','status');
+if(settingsGroups[section]){
+settingsLinks(pane,settingsGroups[section]);
+if(section==='Device' && panelBridge && panelBridge.motionSettings && panelBridge.motionEnabled) motionSettings(pane);
+return;
+}
+if(root==='Device') return inlineDevice(pane,section==='Screensaver'?'saver':section.toLowerCase());
+switch(section){
+case 'Display': return displaySettings(pane);
+case 'Calendar':
+sub(pane,'Month & week','Calendar');
+option(pane,'Week view starts on','weekStart',[['sun','Sunday'],['mon','Monday']]);
+option(pane,'Agenda spacing','agenda',[['relaxed','Relaxed'],['compact','Compact']]);
+option(pane,'Home habit marks','marks',toggle);
+sub(pane,'Calendars & tasks','Connections');
+settingsLinks(pane,settingsGroups.Connections.slice(0,2));
+return;
+case 'Faith': return faithSettings(pane);
+case 'Weather': return weatherSettings(pane);
+case 'Computer': return desktopSettings(pane);
+case 'Files': return fileSettings(pane);
+case 'PIN': return pinSettings(pane);
+case 'Updates': return renderUpdatePane(pane);
+case 'Tracker':
+renderCSV(pane);
+button(pane,'Export via computer','btn small',function(){goSettings('Computer')});
+return;
+case 'Feeds': return calendarFeeds(pane);
+case 'Google': return googleTasks(pane);
+case 'Microsoft': todoSetup(pane);return completionSettings(pane);
+case 'Board': return boardSettings(pane);
+case 'Sources': return taskSources(pane);
+}
+}
+var toggle=[['show','Show'],['hide','Hide']];
+function sub(p,t,icon) {
+var h=add(p,'h3',undefined,'subhead fp-heading');
+add(h,'i').innerHTML=symbol(icon);
+add(h,'span',t);
+}
+function displaySettings(disp) {
 themePicker(disp);
-sub(disp, 'Startup & navigation');
+sub(disp, 'Startup & navigation','Display');
 option(disp, 'Open on', 'startup', [['Home', 'Home'], ['Calendar', 'Calendar'], ['Weather', 'Weather'], ['Tracker', 'Tracker']]);
 option(disp, 'Sidebar', 'navStyle', [['full', 'Icons + labels'], ['icons', 'Icons only']]);
-sub(disp, 'Status bar');
+sub(disp, 'Status bar','Timeline');
 option(disp, 'Date', 'dateStyle', [['long', 'Full'], ['short', 'Short'], ['off', 'Hide']]);
 option(disp, 'Clock format', 'clock', [['auto', 'Device'], ['12', '12 h'], ['24', '24 h']]);
 option(disp, 'Refresh & sleep', 'barStyle', [['both', 'Icons + text'], ['icons', 'Icons only']]);
 option(disp, 'Battery indicator', 'battery', toggle);
 option(disp, 'Refresh animation', 'motion', [['on', 'On'], ['off', 'Off']]);
-sub(disp, 'Home & calendar');
+sub(disp, 'Home','Home');
 option(disp, 'Home layout', 'layout', [['wide', 'Wider progress'], ['even', 'Equal tiles']]);
-option(disp, 'Home habit marks', 'marks', toggle);
-option(disp, 'Agenda spacing', 'agenda', [['relaxed', 'Relaxed'], ['compact', 'Compact']]);
-var weather = pane('Weather', 'Map centred on Muscat. All forecast times use Gulf Standard Time.');
-sub(weather, 'When Weather opens');
+}
+function weatherSettings(weather) {
+add(weather,'p','Centred on Muscat · Gulf Standard Time','note');
+sub(weather, 'When Weather opens','Weather');
 option(weather, 'Starting layer', 'layer', [['rain', 'Rain'], ['chance', 'Precip. %'], ['wind', 'Wind'], ['temp', 'Temperature']]);
 option(weather, 'Map radius', 'radius', scales);
 option(weather, 'Forecast time', 'forecast', [['0', 'Now'], ['1', '+1 h'], ['3', '+3 h'], ['6', '+6 h'], ['12', '+12 h']]);
 add(weather, 'p', 'Precipitation probability starts at the next hour when Now is selected.', 'note');
 option(weather, 'City values', 'values', toggle);
 option(weather, 'Map colours', 'intensity', [['soft', 'Soft'], ['normal', 'Normal'], ['bold', 'Bold']]);
-sub(weather, 'Units');
+sub(weather, 'Units','Thermometer');
 option(weather, 'Temperature', 'temp', [['C', '°C'], ['F', '°F']]);
 option(weather, 'Wind speed', 'wind', [['km/h', 'km/h'], ['m/s', 'm/s'], ['mph', 'mph']]);
-var note = add(wrap, 'div', 'Preferences save automatically on this browser.', 'note');
-note.id = 'prefNote';
-note.setAttribute('role', 'status');
-if (!settingsUnlocked) {
-['App', 'Advanced', 'Connections', 'PIN', 'Updates', 'Tracker'].forEach(function (t) {
-var inert = add(box, 'div');
-inert.hidden = true;
-});
-faithSettings(pane('Faith', 'Choose the tradition and daily practices you want to see.'));
-return;
 }
-appSettings(pane('App', ''));
-desktopSettings(pane('Advanced', 'Temporary access for a computer on your network.'));
-var integrations = pane('Connections', 'Only fill in the values you want to change. Saved credentials stay hidden.');
-var pinCard = pane('PIN', 'Settings also lock when you leave. A new timeout applies the next time you unlock.');
-scopePicker(pinCard);
-option(pinCard, 'Auto-submit PIN', 'autoPIN', [['on', 'On'], ['off', 'Off']]);
-add(pinCard, 'p', 'Automatically check the PIN after the last digit. The PIN length is learned on the first successful unlock.', 'note');
-option(pinCard, 'Lock after', 'lockAfter', [['60', '1 min'], ['120', '2 min'], ['300', '5 min']]);
-sub(pinCard, 'Change PIN');
-var updatesPane = pane('Updates', 'Fire Dashboard v16.3 · App installs require Fire OS confirmation.');
-renderUpdatePane(updatesPane);
-renderCSV(pane('Tracker', 'Preview a CSV before adding it to your local history.'));
-faithSettings(pane('Faith', 'Choose the tradition and daily practices you want to see.'));
-connections141(integrations);
-completionSettings(integrations);
-todoSetup(integrations);
+function boardSettings(integrations) {
 var forms = add(integrations, 'div', undefined, 'settings-grid');
 var left = add(forms, 'div', undefined, 'stack');
 var right = add(forms, 'div', undefined, 'stack');
@@ -8792,7 +9003,7 @@ field(right, 'Trello API key', 'password', 'cfgKey', 'Leave blank to keep curren
 field(right, 'Trello read-only token', 'password', 'cfgToken', 'Leave blank to keep current value');
 var msg = add(integrations, 'div', '');
 var row = add(integrations, 'div', undefined, 'row wrap');
-var saveBtn = add(row, 'button', 'Save integrations', 'btn primary');
+var saveBtn = add(row, 'button', 'Save Trello', 'btn primary');
 saveBtn.onclick = function () {
 saveJson('/api/settings/update', {
 token: settingsToken,
@@ -8807,6 +9018,7 @@ monthGeneration++;
 monthViews = {};
 monthPending = {};
 sync(true);
+if(!document.body.contains(forms)) return;
 document.getElementById('cfgBoard').value = '';
 document.getElementById('cfgKey').value = '';
 document.getElementById('cfgToken').value = '';
@@ -8816,6 +9028,13 @@ msg.className = 'error';
 }
 });
 };
+}
+function pinSettings(pinCard) {
+scopePicker(pinCard);
+option(pinCard, 'Auto-submit PIN', 'autoPIN', [['on', 'On'], ['off', 'Off']]);
+add(pinCard, 'p', 'Automatically check the PIN after the last digit. The PIN length is learned on the first successful unlock.', 'note');
+option(pinCard, 'Lock after', 'lockAfter', [['60', '1 min'], ['120', '2 min'], ['300', '5 min']]);
+sub(pinCard, 'Change PIN','PIN');
 field(pinCard, 'Current PIN', 'password', 'oldPin', 'Required');
 field(pinCard, 'New PIN', 'password', 'nextPin', '6–12 digits');
 field(pinCard, 'Confirm new PIN', 'password', 'nextPin2', 'Repeat new PIN');
@@ -8870,8 +9089,7 @@ syncText();
 switch (tab) {
 case 'Home': return renderHome();
 case 'Faith': return renderFaith(false);
-case 'Calendar': return renderCalendar();
-case 'Timeline': return renderTimeline();
+case 'Calendar': return calendarView==='Week' ? renderWeek() : calendarView==='Timeline' ? renderTimeline() : renderCalendar();
 case 'Weather': return renderAtlas();
 case 'Trello': return renderTrello();
 case 'Tracker': return renderTracker();
@@ -8881,12 +9099,12 @@ default: return renderSettings();
 }
 function renderQuiet() {
 var top = content.scrollTop;
-var panels = content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');
+var panels = content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list,.week-scroll,.timeline-chart');
 var offsets = [];
 for (var i = 0; i < panels.length; i++) offsets.push([panels[i].scrollTop, panels[i].scrollLeft]);
 render();
 content.scrollTop = top;
-panels = content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list');
+panels = content.querySelectorAll('.home-grid>.card,.trello-board,.agenda-scroll,.month-card,.place-list,.week-scroll,.timeline-chart');
 for (var j = 0; j < panels.length && j < offsets.length; j++) {
 panels[j].scrollTop = offsets[j][0];
 panels[j].scrollLeft = offsets[j][1];
@@ -8940,7 +9158,7 @@ clockStyle = style;
 // Keep the existing Home, Calendar and Timeline nodes, including scroll and focus.
 var rollover = minuteKey && minuteKey.slice(0,10) !== m.slice(0,10);
 if (minuteKey && minuteKey !== m && (tab === 'Faith' ||
-(rollover && (['Home','Timeline','Calendar'].indexOf(tab) >= 0 ||
+(rollover && (['Home','Calendar'].indexOf(tab) >= 0 ||
 (tab === 'Tracker' && !trackerDirty))))) renderQuiet();
 minuteKey = m;
 document.getElementById('clock').textContent = headerTime(d);
@@ -8956,7 +9174,7 @@ day: 'numeric',
 month: 'long',
 year: 'numeric'
 });
-if (!rollover && (tab === 'Home' || tab === 'Timeline')) updateProgress();
+if (!rollover && (tab === 'Home' || tab === 'Calendar' && calendarView === 'Timeline')) updateProgress();
 }
 var stateTag = '',
 manualBusy = false,
@@ -9090,7 +9308,7 @@ b.disabled = true;
 b.className = 'btn small refreshing';
 l.textContent = 'Syncing…';
 var started = Date.now();
-if (tab === 'Calendar') monthRequest(true);
+if (tab === 'Calendar') requestVisibleMonths(true);
 if (tab === 'Weather') {
 loadMap(true);
 renderQuiet();
